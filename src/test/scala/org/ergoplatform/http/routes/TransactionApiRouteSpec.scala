@@ -23,6 +23,8 @@ import sigma.Extensions.ArrayOps
 import sigma.ast.{ByteArrayConstant, EvaluatedValue, SType}
 import org.ergoplatform.settings.Constants.TrueTree
 import sigma.Extensions.CollBytesOps
+import sigma.VersionContext
+import sigma.serialization.ErgoTreeSerializer
 
 import java.net.InetSocketAddress
 import scala.concurrent.duration._
@@ -140,6 +142,38 @@ class TransactionApiRouteSpec extends AnyFlatSpec
         status shouldBe StatusCodes.OK
         responseAs[String] shouldEqual chainedTx.id
       }
+  }
+
+  it should "check transaction bytes under the script version of the protocol version" in {
+    // `{ sigmaProp(HEIGHT > 100) }` with a header of tree version 3 (0x0b) and of tree version 4 (0x0c).
+    // Protocol version 4 activates script version 3, so the mempool refuses the version-4 tree at parsing.
+    def txWithOutputTree(treeHex: String): (String, String) = VersionContext.withVersions(4, 4) {
+      val tree = ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(Base16.decode(treeHex).get)
+      val out = new ErgoBoxCandidate(inputBox.value, tree, creationHeight = 0)
+      val tx = ErgoTransaction(IndexedSeq(input), IndexedSeq(), IndexedSeq(out))
+      (Base16.encode(tx.bytes), tx.id)
+    }
+    val (v3Bytes, v3Id) = txWithOutputTree("0b06d191a304c801")
+    val (v4Bytes, _) = txWithOutputTree("0c06d191a304c801")
+    // the routes' own parse failure, not a later check
+    val parseError = "Can not parse transaction bytes: Tree version (4) is above activated script version (3)"
+
+    Post(prefix + "/checkBytes", v3Bytes.asJson) ~> route ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual v3Id
+    }
+    Post(prefix + "/checkBytes", v4Bytes.asJson) ~> route ~> check {
+      status shouldBe StatusCodes.BadRequest
+      responseAs[Json].hcursor.downField("detail").as[String].toOption.get shouldEqual parseError
+    }
+    Post(prefix + "/bytes", v3Bytes.asJson) ~> route ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual v3Id
+    }
+    Post(prefix + "/bytes", v4Bytes.asJson) ~> route ~> check {
+      status shouldBe StatusCodes.BadRequest
+      responseAs[Json].hcursor.downField("detail").as[String].toOption.get shouldEqual parseError
+    }
   }
 
   it should "get unconfirmed txs from mempool" in {

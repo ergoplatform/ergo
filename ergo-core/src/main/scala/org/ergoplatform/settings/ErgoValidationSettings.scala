@@ -7,6 +7,7 @@ import org.ergoplatform.utils
 import org.ergoplatform.serialization.ErgoSerializer
 import org.ergoplatform.validation.{InvalidModifier, ModifierValidator, ValidationResult, ValidationSettings}
 import scorex.util.serialization.{Reader, Writer}
+import sigma.VersionContext
 import sigma.validation.SigmaValidationSettings
 
 import scala.util.Try
@@ -101,8 +102,15 @@ object ErgoValidationSettings {
     * To be used during genesis state creation or to perform static checks that are not allowed
     * to be deactivated via soft-forks.
     */
-  val initial: ErgoValidationSettings = new ErgoValidationSettings(ValidationRules.rulesSpec,
-    org.ergoplatform.validation.ValidationRules.currentSettings,
+  val initial: ErgoValidationSettings = genesis()
+
+  /**
+    * Builds the initial validation settings: the rule set that the updates in block extensions apply to.
+    * `currentSettings` lists different rules under 6.0 (`VersionContext.current.isV6Activated`), so it is read at
+    * version 0 here: `initial` is the genesis rule set whatever context initializes the object.
+    */
+  private[settings] def genesis(): ErgoValidationSettings = new ErgoValidationSettings(ValidationRules.rulesSpec,
+    VersionContext.withVersions(0, 0)(org.ergoplatform.validation.ValidationRules.currentSettings),
     ErgoValidationSettingsUpdate.empty)
 
   /**

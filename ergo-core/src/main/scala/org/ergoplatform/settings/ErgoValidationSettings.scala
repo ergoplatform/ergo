@@ -101,7 +101,12 @@ object ErgoValidationSettings {
     * To be used during genesis state creation or to perform static checks that are not allowed
     * to be deactivated via soft-forks.
     */
-  val initial: ErgoValidationSettings = new ErgoValidationSettings(ValidationRules.rulesSpec,
+  val initial: ErgoValidationSettings = genesis()
+
+  /**
+    * Builds the initial validation settings: the rule set that the updates in block extensions apply to.
+    */
+  private[settings] def genesis(): ErgoValidationSettings = new ErgoValidationSettings(ValidationRules.rulesSpec,
     org.ergoplatform.validation.ValidationRules.currentSettings,
     ErgoValidationSettingsUpdate.empty)
 

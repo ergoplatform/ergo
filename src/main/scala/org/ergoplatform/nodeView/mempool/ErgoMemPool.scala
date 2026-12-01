@@ -368,8 +368,10 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
             case utxo: UtxoState =>
               // Allow proceeded transaction to spend outputs of pooled transactions.
               val utxoWithPool = utxo.withUnconfirmedTransactions(getAll)
-              val resolvedInputs = tx.inputIds.map(utxoWithPool.boxById)
-              if (resolvedInputs.forall(_.isDefined)) {
+              val allUtxosResolved =
+                tx.inputIds.forall(utxoWithPool.boxById(_).isDefined) &&
+                  tx.dataInputs.forall(di => utxoWithPool.boxById(di.boxId).isDefined)
+              if (allUtxosResolved) {
 
                 if (outputsContainReemissionToken(tx.outputCandidates, utxo.stateContext)) {
                   log.info(s"Mempool rejecting transaction with reemission token: ${tx.id}")

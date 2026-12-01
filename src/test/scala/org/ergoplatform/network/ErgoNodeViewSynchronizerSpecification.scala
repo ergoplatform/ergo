@@ -18,10 +18,10 @@ import org.ergoplatform.nodeView.ErgoNodeViewHolder.ReceivableMessages.GetDataFr
 import org.ergoplatform.nodeView.history.{ErgoHistory, ErgoHistoryReader, ErgoSyncInfoMessageSpec, ErgoSyncInfoV2}
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
-import org.ergoplatform.nodeView.state.{StateType, UtxoState}
+import org.ergoplatform.nodeView.state.{SnapshotsInfo, StateType, UtxoState}
 import org.ergoplatform.sanity.ErgoSanity._
 import org.ergoplatform.settings.Constants.TrueTree
-import org.ergoplatform.settings.{ErgoSettings, ErgoSettingsReader, UtxoSettings}
+import org.ergoplatform.settings.{Algos, ErgoSettings, ErgoSettingsReader, UtxoSettings}
 import org.ergoplatform.utils.BoxUtils
 import org.ergoplatform.validation.{ParentHeaderNotFoundError, RecoverableModifierError}
 import org.ergoplatform.wallet.utils.FileUtils
@@ -33,7 +33,9 @@ import scorex.core.network.NetworkController.ReceivableMessages.{PenalizePeer, S
 import org.ergoplatform.network.message._
 import org.ergoplatform.network.peer.{PeerInfo, PenaltyType}
 import scorex.core.network.{ConnectedPeer, DeliveryTracker, SendToPeer, SendToPeers}
+import scorex.crypto.authds.avltree.batch.VersionedLDBAVLStorage.splitDigest
 import scorex.crypto.authds.{ADKey, SerializedAdProof}
+import scorex.crypto.hash.Digest32
 import scorex.util.{ModifierId, bytesToId}
 import org.ergoplatform.serialization.ErgoSerializer
 import org.scalatest.propspec.AnyPropSpec
@@ -1884,6 +1886,118 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
         Some(peer))
 
       requestForModifierSent(ncProbe, Extension.modifierTypeId, unknownSectionId)
+    }
+  }
+
+  property("NodeViewSynchronizer: checkDelivery retries timed-out manifest via GetManifestSpec and bounds retries") {
+    withUtxoBootstrapFixture(utxoBootstrap = true) { ctx =>
+      import ctx._
+
+      val targetHeader = ctx.chain.last
+      val manifestId = Digest32 @@ splitDigest(targetHeader.stateRoot)._1
+      val encManifestId = ModifierId @@ Algos.encode(manifestId)
+
+      val peer1 = peer.copy(
+        connectionId = peer.connectionId.copy(remoteAddress = new InetSocketAddress("127.0.0.1", 39101))
+      )
+      val peer2 = peer.copy(
+        connectionId = peer.connectionId.copy(remoteAddress = new InetSocketAddress("127.0.0.1", 39102))
+      )
+      val peers = Set(peer1, peer2)
+
+      val snapshotsBytes = SnapshotsInfoSpec.toBytes(new SnapshotsInfo(Map(targetHeader.height -> manifestId)))
+      synchronizerMockRef ! Message(SnapshotsInfoSpec, Left(snapshotsBytes), Some(peer1))
+      synchronizerMockRef ! Message(SnapshotsInfoSpec, Left(snapshotsBytes), Some(peer2))
+
+      val initialPeer = ncProbe.fishForSpecificMessage(3.seconds) {
+        case SendToNetwork(msg, SendToPeer(p))
+            if msg.spec.messageCode == GetManifestSpec.messageCode &&
+              msg.data.get.asInstanceOf[Array[Byte]].sameElements(manifestId) =>
+          p
+      }
+      peers should contain(initialPeer)
+      eventually {
+        deliveryTracker.getRequestedInfo(ManifestTypeId.value, encManifestId).map(ri => (ri.peer, ri.checks)) shouldBe
+          Some((initialPeer, 0))
+      }
+
+      // First timeout: must penalize initialPeer, retry via GetManifestSpec (not RequestModifierSpec)
+      // from the other announcing peer, and increment checksDone to 1.
+      synchronizerMockRef ! CheckDelivery(initialPeer, ManifestTypeId.value, encManifestId)
+      val firstRetryPeer = ncProbe.fishForSpecificMessage(3.seconds) {
+        case SendToNetwork(msg, SendToPeer(p)) if msg.spec.messageCode == RequestModifierSpec.messageCode =>
+          fail(s"Unexpected RequestModifierSpec sent for timed-out manifest to $p")
+        case SendToNetwork(msg, SendToPeer(p))
+            if msg.spec.messageCode == GetManifestSpec.messageCode &&
+              msg.data.get.asInstanceOf[Array[Byte]].sameElements(manifestId) =>
+          p
+      }
+      firstRetryPeer should not be initialPeer
+      peers should contain(firstRetryPeer)
+      eventually {
+        deliveryTracker.getRequestedInfo(ManifestTypeId.value, encManifestId).map(ri => (ri.peer, ri.checks)) shouldBe
+          Some((firstRetryPeer, 1))
+      }
+
+      // Subsequent timeouts up to maxDeliveryChecks must increment checksDone and eventually stop at Unknown.
+      val maxChecks = synchronizerSettings.scorexSettings.network.maxDeliveryChecks
+      var currentPeer = firstRetryPeer
+      (2 until maxChecks).foreach { expectedChecks =>
+        synchronizerMockRef ! CheckDelivery(currentPeer, ManifestTypeId.value, encManifestId)
+        val nextPeer = ncProbe.fishForSpecificMessage(3.seconds) {
+          case SendToNetwork(msg, SendToPeer(p)) if msg.spec.messageCode == RequestModifierSpec.messageCode =>
+            fail(s"Unexpected RequestModifierSpec sent for timed-out manifest to $p")
+          case SendToNetwork(msg, SendToPeer(p))
+              if msg.spec.messageCode == GetManifestSpec.messageCode &&
+                msg.data.get.asInstanceOf[Array[Byte]].sameElements(manifestId) =>
+            p
+        }
+        nextPeer should not be currentPeer
+        peers should contain(nextPeer)
+        eventually {
+          deliveryTracker.getRequestedInfo(ManifestTypeId.value, encManifestId).map(ri => (ri.peer, ri.checks)) shouldBe
+            Some((nextPeer, expectedChecks))
+        }
+        currentPeer = nextPeer
+      }
+
+      // Final timeout hits maxDeliveryChecks -> status cleared to Unknown and no further retry sent.
+      synchronizerMockRef ! CheckDelivery(currentPeer, ManifestTypeId.value, encManifestId)
+      eventually {
+        deliveryTracker.status(encManifestId, ManifestTypeId.value, Seq.empty) shouldBe Unknown
+      }
+      val strayRequests = ncProbe.receiveWhile(max = 500.millis, idle = 500.millis) { case m => m }
+        .collect {
+          case stn: SendToNetwork
+              if stn.message.spec.messageCode == GetManifestSpec.messageCode ||
+                stn.message.spec.messageCode == RequestModifierSpec.messageCode =>
+            stn
+        }
+      strayRequests shouldBe empty
+    }
+  }
+
+  property("NodeViewSynchronizer: checkDelivery clears timed-out manifest without RequestModifierSpec when no announcing peers exist") {
+    withUtxoBootstrapFixture(utxoBootstrap = true) { ctx =>
+      import ctx._
+
+      val manifestId = Digest32 @@ splitDigest(ctx.chain.last.stateRoot)._1
+      val encManifestId = ModifierId @@ Algos.encode(manifestId)
+
+      deliveryTracker.setRequested(ManifestTypeId.value, encManifestId, peer)(_ => Cancellable.alreadyCancelled)
+      synchronizerMockRef ! CheckDelivery(peer, ManifestTypeId.value, encManifestId)
+
+      eventually {
+        deliveryTracker.status(encManifestId, ManifestTypeId.value, Seq.empty) shouldBe Unknown
+      }
+      val strayRequests = ncProbe.receiveWhile(max = 500.millis, idle = 500.millis) { case m => m }
+        .collect {
+          case stn: SendToNetwork
+              if stn.message.spec.messageCode == GetManifestSpec.messageCode ||
+                stn.message.spec.messageCode == RequestModifierSpec.messageCode =>
+            stn
+        }
+      strayRequests shouldBe empty
     }
   }
 

@@ -313,9 +313,40 @@ class CandidateGenerator(
 object CandidateGenerator extends ScorexLogging {
 
   /**
-    * Memoized extra-index sync flag for the storage-rent in [[createCandidate]]
+    * Checks whether the extra index is caught up with the best full chain enough for safe
+    * storage-rent collection. One block of lag is tolerated because the indexer updates
+    * asynchronously behind the chain tip. An uninitialized index (height 0) is never treated
+    * as synced, even when the chain itself is at height 0 or 1.
     */
-  private var extraIndexSynced: Boolean = false
+  private[mining] def isExtraIndexSynced(indexedHeight: Int, fullHeight: Int): Boolean =
+    indexedHeight > 0 && fullHeight > 0 &&
+      (indexedHeight == fullHeight || fullHeight - indexedHeight == 1)
+
+  /**
+    * Decides whether [[createCandidate]] should run storage-rent collection for the upcoming block.
+    * Checks the live extra-index height rather than memoizing a process-global latch, so a
+    * candidate built with `extraIndex = false`, at height 0/1, or before a lagging/rebuilding
+    * indexer cannot bypass the sync guard.
+    */
+  private[mining] def shouldCollectStorageRent(
+    ergoSettings: ErgoSettings,
+    history: ErgoHistoryReader,
+    upcomingHeight: Int
+  ): Boolean = {
+    if (!ergoSettings.nodeSettings.storageRentCollection || !ergoSettings.nodeSettings.extraIndex) {
+      false
+    } else if (upcomingHeight - Constants.StoragePeriod <= 0) {
+      false
+    } else {
+      val indexedHeight = ExtraIndexer.getIndex(ExtraIndexer.IndexedHeightKey, history).getInt
+      val fullHeight = history.fullBlockHeight
+      val synced = isExtraIndexSynced(indexedHeight, fullHeight)
+      if (!synced) {
+        log.debug(s"Skipping storage-rent collection: extra index at $indexedHeight, chain at $fullHeight")
+      }
+      synced
+    }
+  }
 
   /**
     * Holder for both candidate block and data for external miners derived from it
@@ -712,55 +743,42 @@ object CandidateGenerator extends ScorexLogging {
       // storage-rent self-claim: sweep rent-eligible boxes directly into the candidate,
       // bypassing the mempool (goes into the block right after the prioritized transactions)
       val rentClaimTxs: Seq[ErgoTransaction] = {
-        // Collect rent only when the extra index is (almost) in sync with the chain: against
-        // a lagging index a temporarily unresolvable box would be mistaken for permanently
-        // unclaimable and evicted below. One block of lag is tolerated, as the indexer may
-        // simply not have processed the chain tip yet. The check is memoized: once synced,
-        // the indexer tracks the chain continuously and the database is not read again.
-        if (!extraIndexSynced) {
-          val indexedHeight = ExtraIndexer.getIndex(ExtraIndexer.IndexedHeightKey, history).getInt
-          val fullHeight = history.fullBlockHeight
-          extraIndexSynced = indexedHeight == fullHeight || indexedHeight + 1 == fullHeight
-          if (!extraIndexSynced) {
-            log.debug(s"Skipping storage-rent collection: extra index at $indexedHeight, chain at $fullHeight")
+        val upcomingHeight = upcomingContext.currentHeight
+        val threshold = upcomingHeight - Constants.StoragePeriod
+        // Collect rent only when storage-rent collection and extraIndex are enabled, the chain
+        // has passed the storage period, and the extra index is (almost) in sync with the chain:
+        // against a lagging index a temporarily unresolvable box would be mistaken for permanently
+        // unclaimable and evicted below.
+        if (shouldCollectStorageRent(ergoSettings, history, upcomingHeight)) {
+          // rent entries carry no payload, so resolve the box through the box-number
+          // index; entries whose box row is gone resolve to nothing and are skipped.
+          // The scan window is wider than the claim cap: the builder stops at
+          // MaxClaims CLAIMED boxes, so junk rows do not starve later claimable ones -
+          // and permanently unclaimable boxes are evicted from the index below, so the
+          // window advances across candidates.
+          val scanned = history.storageRentBoxesAtOrBefore(threshold, 4 * StorageRentClaimBuilder.MaxClaims)
+            .toSeq
+            .flatMap(entry => NumericBoxIndex.getBoxByNumber(history, entry.globalIndex))
+            .flatMap(iEb => state.boxById(ADKey @@ idToBytes(iEb.id)))
+          val params = upcomingContext.currentParameters
+          val reemissionTokenIdOpt =
+            Option(ergoSettings.chainSettings.reemission.reemissionTokenId).filter(_.nonEmpty)
+          val permanentlySkipped = mutable.ArrayBuffer.empty[ModifierId]
+          val claimTxs = StorageRentClaimBuilder.buildClaim(
+            scanned,
+            upcomingHeight,
+            params,
+            minerPk,
+            reemissionTokenIdOpt,
+            ergoSettings.nodeSettings.storageRentTokenWhitelist.map(id => ModifierId @@ id).toSet,
+            b => permanentlySkipped += bytesToId(b.id)
+          ).toSeq
+          if (permanentlySkipped.nonEmpty) {
+            log.warn(s"Removing ${permanentlySkipped.length} storage-rent eligibility entries " +
+              s"for permanently unclaimable boxes: $permanentlySkipped")
+            history.removeStorageRentBoxes(permanentlySkipped.toSeq)
           }
-        }
-        if (ergoSettings.nodeSettings.storageRentCollection && extraIndexSynced) {
-          val upcomingHeight = upcomingContext.currentHeight
-          val threshold = upcomingHeight - Constants.StoragePeriod
-          if (threshold > 0) {
-            // rent entries carry no payload, so resolve the box through the box-number
-            // index; entries whose box row is gone resolve to nothing and are skipped.
-            // The scan window is wider than the claim cap: the builder stops at
-            // MaxClaims CLAIMED boxes, so junk rows do not starve later claimable ones -
-            // and permanently unclaimable boxes are evicted from the index below, so the
-            // window advances across candidates.
-            val scanned = history.storageRentBoxesAtOrBefore(threshold, 4 * StorageRentClaimBuilder.MaxClaims)
-              .toSeq
-              .flatMap(entry => NumericBoxIndex.getBoxByNumber(history, entry.globalIndex))
-              .flatMap(iEb => state.boxById(ADKey @@ idToBytes(iEb.id)))
-            val params = upcomingContext.currentParameters
-            val reemissionTokenIdOpt =
-              Option(ergoSettings.chainSettings.reemission.reemissionTokenId).filter(_.nonEmpty)
-            val permanentlySkipped = mutable.ArrayBuffer.empty[ModifierId]
-            val claimTxs = StorageRentClaimBuilder.buildClaim(
-              scanned,
-              upcomingHeight,
-              params,
-              minerPk,
-              reemissionTokenIdOpt,
-              ergoSettings.nodeSettings.storageRentTokenWhitelist.map(id => ModifierId @@ id).toSet,
-              b => permanentlySkipped += bytesToId(b.id)
-            ).toSeq
-            if (permanentlySkipped.nonEmpty) {
-              log.warn(s"Removing ${permanentlySkipped.length} storage-rent eligibility entries " +
-                s"for permanently unclaimable boxes: $permanentlySkipped")
-              history.removeStorageRentBoxes(permanentlySkipped.toSeq)
-            }
-            claimTxs
-          } else {
-            Seq.empty
-          }
+          claimTxs
         } else {
           Seq.empty
         }

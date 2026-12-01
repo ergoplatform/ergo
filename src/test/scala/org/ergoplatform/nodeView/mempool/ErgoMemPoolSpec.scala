@@ -1,7 +1,7 @@
 package org.ergoplatform.nodeView.mempool
 
 import org.ergoplatform.modifiers.history.header.Header
-import org.ergoplatform.{ErgoBoxCandidate, Input}
+import org.ergoplatform.{DataInput, ErgoBoxCandidate, Input}
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.{ProcessingOutcome, SortingOption}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
@@ -722,6 +722,53 @@ class ErgoMemPoolSpec extends AnyFlatSpec
     outcome.isInstanceOf[ProcessingOutcome.Declined] shouldBe true
     outcome.asInstanceOf[ProcessingOutcome.Declined]
       .e.getMessage.contains("not all utxos in place yet") shouldBe true
+  }
+
+  it should "decline transaction with missing data input UTXOs without invalidating it" in {
+    val (us, bh) = createUtxoState(settings)
+    val genesis = validFullBlock(None, us, bh)
+    val wus = WrappedUtxoState(us, bh, settings).applyModifier(genesis)(_ => ()).get
+
+    val feeProp = settings.chainSettings.monetary.feeProposition
+    val trueBoxes = wus.takeBoxes(100).filter(_.ergoTree == TrueTree).take(2)
+    trueBoxes.size shouldBe 2
+    val spendBox = trueBoxes.head
+    val parentInputBox = trueBoxes(1)
+
+    // Parent transaction creates an unconfirmed box to be referenced as a data input
+    val dataBoxValue = 100000L
+    val parentTx = ErgoTransaction(
+      IndexedSeq(new Input(parentInputBox.id, emptyProverResult)),
+      IndexedSeq.empty,
+      IndexedSeq(
+        new ErgoBoxCandidate(parentInputBox.value - dataBoxValue, feeProp, creationHeight = 0),
+        new ErgoBoxCandidate(dataBoxValue, TrueTree, creationHeight = 0)
+      )
+    )
+    val unconfirmedDataBox = parentTx.outputs(1)
+
+    // Child spends a confirmed box, but references the not-yet-seen unconfirmed box as a data input
+    val childTx = ErgoTransaction(
+      IndexedSeq(new Input(spendBox.id, emptyProverResult)),
+      IndexedSeq(DataInput(unconfirmedDataBox.id)),
+      IndexedSeq(new ErgoBoxCandidate(spendBox.value, feeProp, creationHeight = 0))
+    )
+
+    val pool0 = ErgoMemPool.empty(settings)
+    val (pool1, outcome1) = pool0.process(UnconfirmedTransaction(childTx, None), wus)
+    outcome1.isInstanceOf[ProcessingOutcome.Declined] shouldBe true
+    outcome1.asInstanceOf[ProcessingOutcome.Declined]
+      .e.getMessage.contains("not all utxos in place yet") shouldBe true
+    pool1.isInvalidated(childTx.id) shouldBe false
+    pool1.contains(childTx.id) shouldBe false
+
+    // Once the parent transaction enters the mempool, the exact same child transaction is accepted
+    val (pool2, parentOutcome) = pool1.process(UnconfirmedTransaction(parentTx, None), wus)
+    parentOutcome.isInstanceOf[ProcessingOutcome.Accepted] shouldBe true
+
+    val (pool3, outcome2) = pool2.process(UnconfirmedTransaction(childTx, None), wus)
+    outcome2.isInstanceOf[ProcessingOutcome.Accepted] shouldBe true
+    pool3.contains(childTx.id) shouldBe true
   }
 
   it should "replace multiple double-spending transactions when new one pays more" in {

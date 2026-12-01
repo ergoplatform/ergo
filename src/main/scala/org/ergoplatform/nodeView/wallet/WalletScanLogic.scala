@@ -153,12 +153,16 @@ object WalletScanLogic extends ScorexLogging {
           }
         }
 
-        // Scans related to the transaction
-        val walletscanIds = (spentBoxes ++ myOutputs).flatMap(_.scans).toSet
-        val wtx = WalletTransaction(tx, height, walletscanIds.toSeq)
+        if (myOutputs.nonEmpty || spentBoxes.nonEmpty) {
+          // Scans related to the transaction
+          val walletscanIds = (spentBoxes ++ myOutputs).flatMap(_.scans).toSet
+          val wtx = WalletTransaction(tx, height, walletscanIds.toSeq)
 
-        val inputsSpent = scanResults.inputsSpent ++ spentBoxes.map(tb => SpentInputData(tx.id, tb))
-        ScanResults(scanResults.outputs ++ myOutputs, inputsSpent, scanResults.relatedTransactions :+ wtx)
+          val inputsSpent = scanResults.inputsSpent ++ spentBoxes.map(tb => SpentInputData(tx.id, tb))
+          ScanResults(scanResults.outputs ++ myOutputs, inputsSpent, scanResults.relatedTransactions :+ wtx)
+        } else {
+          scanResults
+        }
       } else {
         scanResults
       }
@@ -227,7 +231,7 @@ object WalletScanLogic extends ScorexLogging {
           val paymentsTriggered = trackedBytes.exists(bs => boxScript.sameElements(bs))
 
           val otherIds = prePaymentStatuses.map(_._1).toSet
-          if (paymentsTriggered) {
+          if (paymentsTriggered || prePaymentStatuses.exists(_._2 == ScanWalletInteraction.Forced)) {
             Set(PaymentsScanId) ++ otherIds
           } else {
             otherIds

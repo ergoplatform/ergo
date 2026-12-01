@@ -284,6 +284,99 @@ class WalletScanLogicSpec extends ErgoCorePropertyTest with DBSpec with WalletTe
     boxes.head.scans shouldBe Set(scanId, Constants.PaymentsScanId)
   }
 
+  property("scan with forced flag adds PaymentsScanId even when scriptsFilter matches without a wallet payment script") {
+    val outs = IndexedSeq(new ErgoBoxCandidate(1000, TrueTree, creationHeight = 1))
+    val tx = new ErgoTransaction(fakeInputs, IndexedSeq.empty, outs)
+
+    // Deterministically simulate a scriptsFilter Bloom false positive for TrueTree (not in trackedBytes)
+    val fpCache = WalletCache(pubkeys, s)
+    fpCache.scriptsFilter.put(TrueTree.bytes)
+    fpCache.scriptsFilter.mightContain(TrueTree.bytes) shouldBe true
+    fpCache.trackedBytes.exists(_.sameElements(TrueTree.bytes)) shouldBe false
+
+    val truePredicate = EqualsScanningPredicate(ErgoBox.ScriptRegId, ByteArrayConstant(TrueTree.bytes))
+    val forcedScan = ScanRequest("Forced scan", truePredicate, Some(ScanWalletInteraction.Forced), Some(false))
+      .toScan(scanId).get
+    val forcedWalletVars = WalletVars(None, Seq(forcedScan), Some(fpCache))(s)
+
+    val forcedBoxes = extractWalletOutputs(tx, Some(1), forcedWalletVars, None)
+    forcedBoxes.size shouldBe 1
+    forcedBoxes.head.scans shouldBe Set(scanId, Constants.PaymentsScanId)
+
+    // Control: Shared scan under the same scriptsFilter false positive must not spuriously add PaymentsScanId
+    val sharedScan = ScanRequest("Shared scan", truePredicate, Some(ScanWalletInteraction.Shared), Some(false))
+      .toScan(scanId).get
+    val sharedWalletVars = WalletVars(None, Seq(sharedScan), Some(fpCache))(s)
+
+    val sharedBoxes = extractWalletOutputs(tx, Some(1), sharedWalletVars, None)
+    sharedBoxes.size shouldBe 1
+    sharedBoxes.head.scans shouldBe Set(scanId)
+
+    // Mining script is also in scriptsFilter while paymentsTriggered is false
+    val miningScript = miningScripts.head
+    val miningTx = new ErgoTransaction(
+      fakeInputs,
+      IndexedSeq.empty,
+      IndexedSeq(new ErgoBoxCandidate(1000, miningScript, creationHeight = 1))
+    )
+    val miningPredicate = EqualsScanningPredicate(ErgoBox.ScriptRegId, ByteArrayConstant(miningScript.bytes))
+    val forcedMiningScan = ScanRequest("Forced mining scan", miningPredicate, Some(ScanWalletInteraction.Forced), Some(false))
+      .toScan(scanId).get
+    val miningWalletVars = WalletVars(None, Seq(forcedMiningScan), Some(WalletCache(pubkeys, s)))(s)
+
+    val miningBoxes = extractWalletOutputs(miningTx, Some(1), miningWalletVars, None)
+    miningBoxes.size shouldBe 1
+    miningBoxes.head.scans shouldBe Set(scanId, Constants.MiningScanId, Constants.PaymentsScanId)
+  }
+
+  property("scanBlockTransactions does not persist WalletTransaction on outputsFilter Bloom false positive") {
+    withVersionedStore(10) { store =>
+      val cache = WalletCache(pubkeys, s)
+      val walletVars = WalletVars(None, Seq.empty, Some(cache))(s)
+      val registry = new WalletRegistry(store)(settings.walletSettings)
+      val offChain = OffChainRegistry.empty
+      val blockId = modIdGen.sample.get
+
+      val unrelatedInput = fakeInputs.head
+      val unrelatedTx = new ErgoTransaction(
+        IndexedSeq(unrelatedInput),
+        IndexedSeq.empty,
+        IndexedSeq(new ErgoBoxCandidate(1000, FalseTree, creationHeight = 1))
+      )
+
+      // Seed outputsFilter with the unrelated input's boxId to deterministically trigger a Bloom false positive
+      val outputsFilter = WalletCache.emptyFilter(WalletProfile.User.outputsFilterSize)
+      outputsFilter.put(unrelatedInput.boxId)
+      outputsFilter.mightContain(unrelatedInput.boxId) shouldBe true
+
+      val (regAfterFp, _, filterAfterFp) = scanBlockTransactions(
+        registry, offChain, walletVars, height = 1, blockId,
+        Seq(unrelatedTx), Some(outputsFilter), None, WalletProfile.User
+      ).get
+
+      regAfterFp.getTx(unrelatedTx.id) shouldBe None
+      regAfterFp.allWalletTxs() shouldBe empty
+      regAfterFp.walletUnspentBoxes() shouldBe empty
+
+      // Verify a genuinely related tx alongside another false-positive tx is still persisted cleanly
+      val pk = ErgoTree.fromSigmaBoolean(pubkeys.head.key)
+      val ownedTx = new ErgoTransaction(
+        fakeInputs,
+        IndexedSeq.empty,
+        IndexedSeq(new ErgoBoxCandidate(2000, pk, creationHeight = 2))
+      )
+      val blockId2 = modIdGen.sample.get
+      val (regAfterMixed, _, _) = scanBlockTransactions(
+        regAfterFp, offChain, walletVars, height = 2, blockId2,
+        Seq(unrelatedTx, ownedTx), Some(filterAfterFp), None, WalletProfile.User
+      ).get
+
+      regAfterMixed.getTx(unrelatedTx.id) shouldBe None
+      regAfterMixed.getTx(ownedTx.id).map(_.scanIds.toSet) shouldBe Some(Set(Constants.PaymentsScanId))
+      regAfterMixed.allWalletTxs().map(_.id) shouldBe Seq(ownedTx.id)
+    }
+  }
+
   property("persisted Long equality scan classifies future outputs after reopen") {
     val directory = createTempDir
     val options = new Options().createIfMissing(true)

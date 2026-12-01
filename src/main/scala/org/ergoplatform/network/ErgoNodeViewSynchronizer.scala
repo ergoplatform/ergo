@@ -676,8 +676,8 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     }
   }
 
-  private def requestManifest(manifestId: ManifestId, peer: ConnectedPeer): Unit = {
-    deliveryTracker.setRequested(ManifestTypeId.value, ModifierId @@ Algos.encode(manifestId), peer) { deliveryCheck =>
+  private def requestManifest(manifestId: ManifestId, peer: ConnectedPeer, checksDone: Int = 0): Unit = {
+    deliveryTracker.setRequested(ManifestTypeId.value, ModifierId @@ Algos.encode(manifestId), peer, checksDone) { deliveryCheck =>
       context.system.scheduler.scheduleOnce(deliveryTimeout, self, deliveryCheck)
     }
     val msg = Message(GetManifestSpec, Right(manifestId), None)
@@ -1433,7 +1433,25 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
                 case Some(newPeer) => requestUtxoSetChunk(Digest32 @@ Algos.decode(modifierId).get, newPeer)
                 case None => log.warn(s"No peer found to download UTXO set chunk $modifierId")
               }
-             } else {
+            } else if (modifierTypeId == ManifestTypeId.value) {
+              // choose a peer that announced this manifest, preferring peers other than the one that timed out
+              val peers = availableManifests.get(modifierId).map(_._2).getOrElse(Seq.empty)
+              val otherPeers = peers.filterNot(_ == peer)
+              val candidatePeers = if (otherPeers.nonEmpty) otherPeers else peers
+              val newPeerOpt = if (candidatePeers.nonEmpty) {
+                Some(candidatePeers(scala.util.Random.nextInt(candidatePeers.size)))
+              } else {
+                None
+              }
+              log.info(s"Rescheduling request for UTXO set manifest $modifierId , new peer $newPeerOpt")
+              deliveryTracker.setUnknown(modifierId, modifierTypeId)
+              newPeerOpt match {
+                case Some(newPeer) =>
+                  requestManifest(Digest32 @@ Algos.decode(modifierId).get, newPeer, checksDone)
+                case None =>
+                  log.warn(s"No peer found to download UTXO set manifest $modifierId")
+              }
+            } else {
                // randomly choose a peer for another block sections download attempt
               val newPeerCandidates: Seq[ConnectedPeer] = if (modifierTypeId == Header.modifierTypeId) {
                 getPeersForDownloadingHeaders(peer).toSeq

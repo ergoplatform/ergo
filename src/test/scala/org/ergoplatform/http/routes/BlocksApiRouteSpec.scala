@@ -307,6 +307,10 @@ class BlocksApiRouteSpec
       localHistory.contains(removedBlock.blockTransactions.id) shouldBe false
       localHistory.isSemanticallyValid(removedBlock.id) shouldBe ModifierSemanticValidity.Absent
       localHistory.isSemanticallyValid(removedBlock.blockTransactions.id) shouldBe ModifierSemanticValidity.Absent
+      removedBlock.header.sectionIds.foreach { case (_, sectionId) =>
+        localHistory.contains(sectionId) shouldBe false
+        localHistory.isSemanticallyValid(sectionId) shouldBe ModifierSemanticValidity.Absent
+      }
     }
 
     // 3. Re-apply blocks 3, 4, 5 and mark valid — they must be accepted and become Valid again

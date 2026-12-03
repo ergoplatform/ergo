@@ -32,7 +32,7 @@ trait CorsHandler extends Directives {
   private def preflightRequestHandler: Route = options {
     complete {
       HttpResponse(StatusCodes.OK)
-        .withHeaders(`Access-Control-Allow-Methods`(OPTIONS, POST, PUT, GET, DELETE))
+        .withHeaders(`Access-Control-Allow-Methods`(OPTIONS, POST, PUT, GET, HEAD, DELETE))
     }
   }
 

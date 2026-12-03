@@ -53,7 +53,8 @@ case class NodeConfigurationSettings(override val stateType: StateType,
                                      storageRentCollection: Boolean = false,
                                      storageRentTokenWhitelist: Seq[String] = Seq.empty,
                                      blacklistedTransactions: Seq[String] = Seq.empty,
-                                     checkpoint: Option[CheckpointSettings] = None) extends ClientCapabilities {
+                                     checkpoint: Option[CheckpointSettings] = None,
+                                     nipopowV2Settings: NipopowV2Settings = NipopowV2Settings.disabled) extends ClientCapabilities {
   /**
     * Whether the node keeping all the full blocks of the blockchain or not.
     * @return true if the blockchain is pruned, false if not
@@ -67,7 +68,8 @@ case class NodeConfigurationSettings(override val stateType: StateType,
   * Custom config reader for ergo.node settings section
   */
 trait NodeConfigurationReaders extends StateTypeReaders with CheckpointingSettingsReader
-                                  with UtxoSettingsReader with NipopowSettingsReader with ModifierIdReader {
+                                  with UtxoSettingsReader with NipopowSettingsReader
+                                  with NipopowV2SettingsReader with ModifierIdReader {
 
   implicit val nodeConfigurationReader: ValueReader[NodeConfigurationSettings] = { (cfg, path) =>
     val stateTypeKey = s"$path.stateType"
@@ -101,7 +103,8 @@ trait NodeConfigurationReaders extends StateTypeReaders with CheckpointingSettin
       cfg.as[Boolean](s"$path.storageRentCollection"),
       cfg.as[Seq[String]](s"$path.storageRentTokenWhitelist"),
       cfg.as[Seq[String]](s"$path.blacklistedTransactions"),
-      cfg.as[Option[CheckpointSettings]](s"$path.checkpoint")
+      cfg.as[Option[CheckpointSettings]](s"$path.checkpoint"),
+      cfg.as[Option[NipopowV2Settings]](s"$path.nipopowV2").getOrElse(NipopowV2Settings.disabled)
     )
   }
 

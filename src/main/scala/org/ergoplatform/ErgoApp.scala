@@ -182,6 +182,15 @@ class ErgoApp(args: Args) extends ScorexLogging {
       None
     }
 
+  private val nipopowV2RouteOpt: Option[ApiRoute] =
+    if (ergoSettings.nodeSettings.nipopowV2Settings.serve) {
+      val dir = ergoSettings.nodeSettings.nipopowV2Settings.resolvedBundleDir(ergoSettings.directory)
+      log.info(s"EIP-0054 NiPoPoW V2 static transport enabled (bundleDir = $dir)")
+      Some(NipopowV2ApiRoute(readersHolderRef, ergoSettings))
+    } else {
+      None
+    }
+
   private val apiRoutes: Seq[ApiRoute] = Seq(
     EmissionApiRoute(ergoSettings),
     ErgoUtilsApiRoute(ergoSettings),
@@ -202,7 +211,7 @@ class ErgoApp(args: Args) extends ScorexLogging {
     ScriptApiRoute(readersHolderRef, ergoSettings),
     ScanApiRoute(readersHolderRef, ergoSettings),
     NodeApiRoute(ergoSettings)
-  ) ++ minerRefOpt.map(minerRef => MiningApiRoute(minerRef, ergoSettings)).toSeq
+  ) ++ minerRefOpt.map(minerRef => MiningApiRoute(minerRef, ergoSettings)).toSeq ++ nipopowV2RouteOpt.toSeq
 
   private val swaggerRoute = SwaggerRoute(scorexSettings.restApi, swaggerConfig)
   private val panelRoute   = NodePanelRoute()

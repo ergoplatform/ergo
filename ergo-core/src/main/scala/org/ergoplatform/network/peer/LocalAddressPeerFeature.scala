@@ -21,7 +21,10 @@ case class LocalAddressPeerFeature(address: InetSocketAddress) extends PeerFeatu
 
 object LocalAddressPeerFeatureSerializer extends ErgoSerializer[LocalAddressPeerFeature] {
 
-  private val AddressLength = 4
+  private val IPv4AddressLength = 4
+  private val IPv6AddressLength = 16
+  private val MinPortLength = 1
+  private val MaxPortLength = 3
 
   override def serialize(obj: LocalAddressPeerFeature, w: Writer): Unit = {
     w.putBytes(obj.address.getAddress.getAddress)
@@ -29,8 +32,18 @@ object LocalAddressPeerFeatureSerializer extends ErgoSerializer[LocalAddressPeer
   }
 
   override def parse(r: Reader): LocalAddressPeerFeature = {
-    val fa = r.getBytes(AddressLength)
+    val remaining = r.remaining
+    val addressLength =
+      if (remaining >= IPv4AddressLength + MinPortLength && remaining <= IPv4AddressLength + MaxPortLength) {
+        IPv4AddressLength
+      } else if (remaining >= IPv6AddressLength + MinPortLength && remaining <= IPv6AddressLength + MaxPortLength) {
+        IPv6AddressLength
+      } else {
+        throw new IllegalArgumentException(s"Invalid LocalAddressPeerFeature length: $remaining")
+      }
+    val fa = r.getBytes(addressLength)
     val port = r.getUInt().toIntExact
+    require(r.remaining == 0, s"Unexpected trailing bytes in LocalAddressPeerFeature: ${r.remaining}")
     LocalAddressPeerFeature(new InetSocketAddress(InetAddress.getByAddress(fa), port))
   }
 }

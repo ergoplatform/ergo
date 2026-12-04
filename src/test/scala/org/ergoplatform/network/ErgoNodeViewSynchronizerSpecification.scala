@@ -2605,4 +2605,39 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
       invTxAndExpectRequest(announcerB, tx)
     }
   }
+
+  property("NodeViewSynchronizer: nipopowProviders preserves per-peer dedupe during bootstrap and clears once history has a header") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val emptyHistory = generateHistory(
+        verifyTransactions = true,
+        StateType.Utxo,
+        PoPoWBootstrap = true,
+        blocksToKeep = -1
+      )
+      emptyHistory.bestHeaderOpt shouldBe None
+
+      synchronizerRef ! ChangedHistory(emptyHistory)
+      val peerA = newPeer
+      val peerB = newPeer
+      val proofMsgBytes = NipopowProofSpec.toBytes(Array[Byte](0x01))
+
+      synchronizerRef ! Message(NipopowProofSpec, Left(proofMsgBytes), Some(peerA))
+      synchronizerRef ! Message(NipopowProofSpec, Left(proofMsgBytes), Some(peerB))
+      eventually {
+        synchronizerTestRef.underlyingActor.nipopowProvidersCount shouldBe 2
+      }
+
+      // Disconnecting during bootstrap keeps per-peer deduplication intact for quorum checks.
+      synchronizerRef ! DisconnectedPeer(peerA)
+      synchronizerTestRef.underlyingActor.nipopowProvidersCount shouldBe 2
+
+      // Once history receives at least one header, nipopowProviders is cleared completely.
+      synchronizerRef ! ChangedHistory(declinedHistory)
+      eventually {
+        synchronizerTestRef.underlyingActor.nipopowProvidersCount shouldBe 0
+      }
+    }
+  }
 }

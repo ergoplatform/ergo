@@ -192,9 +192,8 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
   private val availableManifests = mutable.Map[ModifierId, (Height, Seq[ConnectedPeer])]()
 
   /**
-   * Peers provided nipopow poofs
+   * Peers that provided NiPoPoW proofs during initial bootstrap
    */
-  //todo: clear after bootstrapping
   private val nipopowProviders = mutable.Set[ConnectedPeer]()
 
   /**
@@ -1183,6 +1182,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
         log.info(s"Received Nipopow proof from $peer again")
       }
     } else {
+      nipopowProviders.clear()
       log.warn("Got nipopow proof, but it is already applied")
     }
   }
@@ -1529,6 +1529,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
   private[network] def txProcessingCacheSize: Int = txProcessingCache.size
 
   /**
+    * Number of peers currently tracked as NiPoPoW proof providers, exposed for tests
+    */
+  private[network] def nipopowProvidersCount: Int = nipopowProviders.size
+
+  /**
     * Whether a transaction of the peer may be sent to the mempool now: the peer is within its budget even when each of
     * its transactions in processing (`txsInProcessing`, not counting this one) is charged the floor. With nothing in
     * processing this is the check against the budget alone. As every decline of the peer charged in a block was
@@ -1733,6 +1738,9 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
       deliveryTracker.setInvalid(modId, modTypeId).foreach(penalizeMisbehavingPeer)
 
     case ChangedHistory(newHistoryReader: ErgoHistory) =>
+      if (newHistoryReader.bestHeaderOpt.nonEmpty) {
+        nipopowProviders.clear()
+      }
       context.become(initialized(newHistoryReader, mempoolReader, utxoStateReaderOpt, blockAppliedTxsCache))
 
     case ChangedMempool(newMempoolReader: ErgoMemPool) =>
@@ -1848,6 +1856,9 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
                    usr: Option[UtxoStateReader],
                    blockAppliedTxsCache: FixedSizeApproximateCacheQueue): PartialFunction[Any, Unit] = {
     case ChangedHistory(historyReader: ErgoHistory) =>
+      if (historyReader.bestHeaderOpt.nonEmpty) {
+        nipopowProviders.clear()
+      }
       mp match {
         case Some(mempoolReader) =>
           context.become(initialized(historyReader, mempoolReader, usr, blockAppliedTxsCache))

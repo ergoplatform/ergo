@@ -1,15 +1,19 @@
 package org.ergoplatform.nodeView.history
 
 import org.ergoplatform.mining.AutolykosPowScheme
-import org.ergoplatform.modifiers.{ErgoFullBlock, SnapshotsInfoTypeId}
-import org.ergoplatform.modifiers.history.HeaderChain
+import org.ergoplatform.modifiers.{BlockSection, ErgoFullBlock, SnapshotsInfoTypeId}
+import org.ergoplatform.modifiers.history.{HeaderChain, HistoryModifierSerializer}
 import org.ergoplatform.modifiers.history.popow.PoPowHeader
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils.GenesisHeight
+import org.ergoplatform.nodeView.history.storage.HistoryStorage
 import org.ergoplatform.nodeView.state.StateType
 import org.ergoplatform.settings.{Constants, NipopowSettings}
 import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.ergoplatform.wallet.utils.FileUtils
+import scorex.db.{ByteArrayWrapper, LDBFactory}
 import scorex.util.ModifierId
+
+import scala.util.{Failure, Try}
 
 class PopowProcessorSpecification extends ErgoCorePropertyTest with FileUtils {
   import org.ergoplatform.utils.HistoryTestHelpers._
@@ -292,6 +296,50 @@ class PopowProcessorSpecification extends ErgoCorePropertyTest with FileUtils {
       s"without: synced=${without.isHeadersChainSynced} floor=${without.minimalFullBlockHeight} h=${without.headersHeight}: ") {
       withNipopow.isHeadersChainSynced shouldBe without.isHeadersChainSynced
       withNipopow.minimalFullBlockHeight shouldBe without.minimalFullBlockHeight
+    }
+  }
+
+  property("popow proof application fails cleanly on storage error and allows retry once storage recovers") {
+    val (_, proofBytes, genesisId) = senderChainAndProof()
+    val settings = bootstrapSettings(genesisId, blocksToKeep = 60)
+    val indexStore = LDBFactory.createKvDb(s"${settings.directory}/history/index")
+    val objectsStore = LDBFactory.createKvDb(s"${settings.directory}/history/objects")
+    val extraStore = LDBFactory.createKvDb(s"${settings.directory}/history/extra")
+    var failInsert = true
+    val storage = new HistoryStorage(indexStore, objectsStore, extraStore, settings.cacheSettings) {
+      override def insert(indexesToInsert: Array[(ByteArrayWrapper, Array[Byte])],
+                          objectsToInsert: Array[BlockSection],
+                          indexesToRemove: Array[ByteArrayWrapper] = Array.empty): Try[Unit] = {
+        if (failInsert) {
+          // Simulate objectsStore succeeding before indexStore fails
+          objectsStore.insert(
+            objectsToInsert.map(_.serializedId),
+            objectsToInsert.map(HistoryModifierSerializer.toBytes)
+          )
+          Failure(new RuntimeException("simulated index write failure"))
+        } else {
+          super.insert(indexesToInsert, objectsToInsert, indexesToRemove)
+        }
+      }
+    }
+
+    val history = ErgoHistory.readOrGenerate(settings, storage)(null)
+    val proof = history.nipopowSerializer.parseBytes(proofBytes)
+    try {
+      history.applyPopowProof(proof)
+      history.bestHeaderOpt shouldBe None
+      history.headersHeight shouldBe 0
+      history.isHeadersChainSynced shouldBe false
+      proof.headersChain.exists(h => history.contains(h.id)) shouldBe false
+
+      // Once storage recovers, retrying applies the proof cleanly.
+      failInsert = false
+      history.applyPopowProof(proof)
+      history.bestHeaderOpt shouldBe Some(proof.headersChain.last)
+      history.headersHeight shouldBe proof.headersChain.last.height
+      history.isHeadersChainSynced shouldBe true
+    } finally {
+      history.closeStorage()
     }
   }
 }

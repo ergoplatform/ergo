@@ -21,6 +21,7 @@ import scorex.util._
 import scorex.util.encode.Base16
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.util.{Failure, Success, Try}
 
@@ -124,6 +125,52 @@ trait HeadersProcessor extends ToDownloadProcessor with PopowProcessor with Scor
           Success(ProgressInfo(None, Seq.empty, toProcess, toDownloadIds))
         case None =>
           Failure(CriticalSystemException("History should always have best header on header application"))
+      }
+    }
+  }
+
+  override protected def processPopowHeaders(headers: Seq[Header]): Try[Unit] = synchronized {
+    val newHeaders = headers.filterNot(h => historyReader.contains(h.id))
+    if (newHeaders.isEmpty) {
+      Success(())
+    } else {
+      val scoreCache = mutable.Map[ModifierId, BigInt]()
+      val heightIdsCache = mutable.Map[Int, Seq[ModifierId]]()
+      val indexes = ArrayBuffer.empty[(ByteArrayWrapper, Array[Byte])]
+      var lastHeaderOpt: Option[Header] = None
+
+      newHeaders.foreach { h =>
+        val parentScore = scoreCache.getOrElse(h.parentId, scoreOf(h.parentId).getOrElse(BigInt(0)))
+        val score = parentScore + h.requiredDifficulty
+        scoreCache.put(h.id, score)
+
+        if (h.isGenesis) log.info(s"Processing genesis header ${h.encodedId}")
+        log.info(s"Processing nipopow header ${h.encodedId}")
+
+        val existingIds = heightIdsCache.getOrElse(h.height, headerIdsAtHeight(h.height))
+        val updatedIds = h.id +: existingIds.filterNot(_ == h.id)
+        heightIdsCache.put(h.height, updatedIds)
+
+        indexes += (headerScoreKey(h.id) -> score.toByteArray)
+        indexes += (headerHeightKey(h.id) -> Ints.toByteArray(h.height))
+        lastHeaderOpt = Some(h)
+      }
+
+      heightIdsCache.foreach { case (height, ids) =>
+        indexes += (heightIdsKey(height) -> ids.flatMap(idToBytes).toArray)
+      }
+      lastHeaderOpt.foreach { tip =>
+        indexes += (BestHeaderKey -> idToBytes(tip.id))
+      }
+
+      val objects: Array[BlockSection] = newHeaders.toArray[BlockSection]
+      historyStorage.insert(indexes.toArray, objects).recoverWith { case err =>
+        // If objectsStore succeeded before indexStore failed, remove the orphaned header objects
+        // so history remains clean and a subsequent NiPoPoW bootstrap attempt can retry.
+        historyStorage.remove(Array.empty, newHeaders.map(_.id).toArray).failed.foreach { cleanupErr =>
+          log.error("Failed to clean up partially written NiPoPoW header objects after insert failure", cleanupErr)
+        }
+        Failure(err)
       }
     }
   }

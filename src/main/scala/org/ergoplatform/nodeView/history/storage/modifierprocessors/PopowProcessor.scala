@@ -13,7 +13,7 @@ import org.ergoplatform.settings.Constants.HashLength
 import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, ScorexLogging}
 
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 
 /**
   * Functional component of history storage and processing, which is focused on processing NiPoPoWs and storing
@@ -64,6 +64,12 @@ trait PopowProcessor extends BasicReaders with ScorexLogging {
     * @return ProgressInfo - info required for State to be consistent with History
     */
   protected def process(h: Header, nipopowMode: Boolean): Try[ProgressInfo[BlockSection]]
+
+  /**
+    * Atomically persist a sequence of NiPoPoW proof headers into history storage.
+    * On storage failure, no partial index state (including BestHeaderKey) is left committed.
+    */
+  protected def processPopowHeaders(headers: Seq[Header]): Try[Unit]
 
   /**
     * Checks whether it's time to download full chain after header `header`, see `ToDownloadProcessor`
@@ -146,16 +152,16 @@ trait PopowProcessor extends BasicReaders with ScorexLogging {
       case res: CorrectNipopowProofVerificationResult =>
         if (res.totalProofsProcessed >= nipopowSettings.p2pNipopows) {
           val headersToApply = nipopowVerifier.bestChain.sortBy(_.height) // sorting could be an overkill, but anyway
-          headersToApply.foreach { h =>
-            if (!historyReader.contains(h.id)) {
-              process(h, nipopowMode = true)
-            }
+          processPopowHeaders(headersToApply) match {
+            case Success(_) =>
+              // proof prefix is sparse, so only the best stored header of the proof is used to check whether headers
+              // chain is synced and full blocks could be downloaded
+              headersToApply.reverseIterator.find(h => historyReader.contains(h.id)).foreach(toDownload)
+              nipopowVerifier.reset()
+              log.info(s"Nipopow proof applied, best header now is ${historyReader.bestHeaderOpt}")
+            case Failure(err) =>
+              log.error("Failed to apply NiPoPoW proof headers to history storage", err)
           }
-          // proof prefix is sparse, so only the best stored header of the proof is used to check whether headers
-          // chain is synced and full blocks could be downloaded
-          headersToApply.reverseIterator.find(h => historyReader.contains(h.id)).foreach(toDownload)
-          nipopowVerifier.reset()
-          log.info(s"Nipopow proof applied, best header now is ${historyReader.bestHeaderOpt}")
         } else {
           log.info(s"Processed ${res.totalProofsProcessed} NiPoPoW proofs, quorum needed: ${nipopowSettings.p2pNipopows}")
         }

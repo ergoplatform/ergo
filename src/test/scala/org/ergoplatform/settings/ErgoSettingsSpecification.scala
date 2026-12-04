@@ -1,9 +1,16 @@
 package org.ergoplatform.settings
 
 import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
+import org.ergoplatform.{P2PKAddress, Pay2SAddress}
+import org.ergoplatform.mining.groupElemToBytes
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.SortingOption
 import org.ergoplatform.nodeView.state.StateType
+import org.ergoplatform.settings.Constants.TrueTree
 import org.ergoplatform.utils.ErgoCorePropertyTest
+import scorex.util.encode.Base16
+import sigma.crypto.CryptoConstants
+import sigma.data.ProveDlog
+import sigmastate.crypto.DLogProtocol.DLogProverInput
 
 import java.net.{InetSocketAddress, URI}
 import java.nio.charset.StandardCharsets
@@ -489,6 +496,39 @@ class ErgoSettingsSpecification extends ErgoCorePropertyTest {
       Files.walk(tempRoot)
         .sorted(java.util.Comparator.reverseOrder())
         .forEach(p => { p.toFile.delete(); () })
+    }
+  }
+
+  property("miningPubKey accepts valid compressed hex or P2PK address and rejects invalid or identity values") {
+    val validPk: ProveDlog = DLogProverInput.random().publicImage
+    val validHex = Base16.encode(validPk.pkBytes)
+    val validP2pkAddress = initSettings.addressEncoder.toString(P2PKAddress(validPk)(initSettings.addressEncoder))
+    val p2sAddress = initSettings.addressEncoder.toString(Pay2SAddress(TrueTree)(initSettings.addressEncoder))
+    val identityPk = ProveDlog(CryptoConstants.dlogGroup.identity)
+    val identityHex = Base16.encode(groupElemToBytes(CryptoConstants.dlogGroup.identity))
+    val identityP2pkAddress = initSettings.addressEncoder.toString(P2PKAddress(identityPk)(initSettings.addressEncoder))
+
+    def withMiningPubKey(value: Option[String]): ErgoSettings =
+      initSettings.copy(nodeSettings = initSettings.nodeSettings.copy(miningPubKeyHex = value))
+
+    withMiningPubKey(None).miningPubKey shouldBe None
+    withMiningPubKey(Some(validHex)).miningPubKey shouldBe Some(validPk)
+    withMiningPubKey(Some(validP2pkAddress)).miningPubKey shouldBe Some(validPk)
+
+    val invalidValues = Seq(
+      "",
+      "not-hex-and-not-an-address",
+      "deadbeef",
+      validHex + "00",
+      "02" + "ff" * 32,
+      identityHex,
+      identityP2pkAddress,
+      p2sAddress
+    )
+    invalidValues.foreach { invalid =>
+      withClue(s"miningPubKeyHex=$invalid: ") {
+        an[Error] should be thrownBy withMiningPubKey(Some(invalid))
+      }
     }
   }
 

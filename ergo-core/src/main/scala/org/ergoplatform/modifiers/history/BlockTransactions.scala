@@ -130,8 +130,8 @@ object BlockTransactions extends ApiCodecs {
       headerId <- c.downField("headerId").as[ModifierId]
       transactions <- c.downField("transactions").as[mutable.WrappedArray[ErgoTransaction]]
       blockVersion <- c.downField("blockVersion").as[Version]
-      size <- c.downField("size").as[Int]
-    } yield BlockTransactions(headerId, blockVersion, transactions.toSeq, Some(size))
+      _ <- c.downField("size").as[Option[Int]]
+    } yield BlockTransactions(headerId, blockVersion, transactions.toSeq, None)
   }
 }
 

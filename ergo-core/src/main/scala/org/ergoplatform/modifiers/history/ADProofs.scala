@@ -90,8 +90,8 @@ object ADProofs extends ApiCodecs {
     for {
       headerId <- c.downField("headerId").as[ModifierId]
       proofBytes <- c.downField("proofBytes").as[Array[Byte]]
-      size <- c.downField("size").as[Option[Int]]
-    } yield ADProofs(headerId, SerializedAdProof @@ proofBytes, size)
+      _ <- c.downField("size").as[Option[Int]]
+    } yield ADProofs(headerId, SerializedAdProof @@ proofBytes, None)
   }
 }
 

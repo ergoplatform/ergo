@@ -826,7 +826,7 @@ class VerifyADHistorySpecification extends ErgoCorePropertyTest with NoShrink {
     def appendForkHeader(prev: Option[Header], ts: Long, tag: Byte): Header = {
       val nBits = prev
         .map(p => DifficultySerializer.encodeCompactBits(history.requiredDifficultyAfter(p)))
-        .getOrElse(history.chainSettings.initialNBits)
+        .getOrElse(DifficultySerializer.encodeCompactBits(initialDiff))
       val extHash = Digest32 @@ Array.fill(32)(tag)
       val header = nextHeader(prev, history.difficultyCalculator, extensionHash = extHash,
         tsOpt = Some(ts), diffBitsOpt = Some(nBits), useRealTs = false)

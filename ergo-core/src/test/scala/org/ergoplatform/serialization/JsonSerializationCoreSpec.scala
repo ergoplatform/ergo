@@ -7,6 +7,7 @@ import org.ergoplatform.ErgoBox.{AdditionalRegisters, NonMandatoryRegisterId}
 import org.ergoplatform.http.api.ApiCodecs
 import org.ergoplatform.http.api.ApiEncoderOption.HideDetails.implicitValue
 import org.ergoplatform.http.api.ApiEncoderOption.{Detalization, ShowDetails}
+import org.ergoplatform.modifiers.history.{ADProofs, BlockTransactions}
 import org.ergoplatform.sdk.wallet.secrets.{DhtSecretKey, DlogSecretKey}
 import org.ergoplatform.settings.Algos
 import org.ergoplatform.utils.ErgoCorePropertyTest
@@ -22,6 +23,7 @@ class JsonSerializationCoreSpec extends ErgoCorePropertyTest
   with ApiCodecs {
   import org.ergoplatform.wallet.utils.WalletGenerators._
   import org.ergoplatform.utils.generators.ErgoCoreGenerators._
+  import org.ergoplatform.utils.generators.ErgoCoreTransactionGenerators._
 
   property("ErgoBox should be converted into json correctly") {
     forAll(ergoBoxGen) { box =>
@@ -82,6 +84,42 @@ class JsonSerializationCoreSpec extends ErgoCorePropertyTest
       decoded.get.isLeft shouldBe true
       decoded.get.left.get.message.toLowerCase should include ("hex")
     }
+  }
+
+  property("BlockTransactions json decoder ignores forged size and computes actual serialized size") {
+    val bt = invalidBlockTransactionsGen.sample.get
+    val expectedSize = bt.bytes.length
+    val baseJson = bt.asJson
+
+    Seq(1, -1, 0, Int.MaxValue).foreach { forgedSize =>
+      val tampered = baseJson.mapObject(_.add("size", forgedSize.asJson))
+      val decoded = tampered.as[BlockTransactions].toOption.get
+      decoded.sizeOpt shouldBe None
+      decoded.size shouldBe expectedSize
+    }
+
+    val withoutSize = baseJson.mapObject(_.remove("size"))
+    val decodedWithoutSize = withoutSize.as[BlockTransactions].toOption.get
+    decodedWithoutSize.sizeOpt shouldBe None
+    decodedWithoutSize.size shouldBe expectedSize
+  }
+
+  property("ADProofs json decoder ignores forged size and computes actual serialized size") {
+    val proofs = randomADProofsGen.sample.get
+    val expectedSize = proofs.bytes.length
+    val baseJson = proofs.asJson
+
+    Seq(1, -1, 0, Int.MaxValue).foreach { forgedSize =>
+      val tampered = baseJson.mapObject(_.add("size", forgedSize.asJson))
+      val decoded = tampered.as[ADProofs].toOption.get
+      decoded.sizeOpt shouldBe None
+      decoded.size shouldBe expectedSize
+    }
+
+    val withoutSize = baseJson.mapObject(_.remove("size"))
+    val decodedWithoutSize = withoutSize.as[ADProofs].toOption.get
+    decodedWithoutSize.sizeOpt shouldBe None
+    decodedWithoutSize.size shouldBe expectedSize
   }
 
   private def checkTrackedBox(c: ACursor, b: TrackedBox)(implicit opts: Detalization) = {

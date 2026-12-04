@@ -10,6 +10,7 @@ import org.ergoplatform.mining.AutolykosPowScheme
 import org.ergoplatform.modifiers.history._
 import org.ergoplatform.modifiers.history.header.{Header, PreGenesisHeader}
 import org.ergoplatform.modifiers.{BlockSection, ErgoFullBlock, ErgoNodeViewModifier, NonHeaderBlockSection}
+import org.ergoplatform.nodeView.history.ErgoHistoryUtils.GenesisHeight
 import org.ergoplatform.nodeView.history.extra.ExtraIndexer.{GlobalBoxIndexKey, GlobalTxIndexKey, IndexedHeaderIdKey,
   IndexedHeightKey, NewestVersion, NewestVersionBytes, RentIndexEnabledBytes, RentIndexEnabledKey, RollbackToKey, SchemaVersionKey}
 import org.ergoplatform.nodeView.history.extra.{ExtraIndex, IndexedErgoBox, IndexedErgoTransaction, NumericBoxIndex, NumericTxIndex}
@@ -146,20 +147,21 @@ trait ErgoHistory
             }
           case _ =>
             // Modifiers from best header and best full chain are involved, links change required
-            val newBestHeaderOpt = loopHeightDown(headersHeight, id => !invalidatedIds.contains(id))
+            val newBestHeaderOpt = bestSurvivingHeader(invalidatedHeader, invalidatedIds)
             // The per-height rows are also the source for bestHeaderIdAtHeight and V2 sync.
-            // Only the divergent suffix needs rewriting; the first matching row is the
-            // common ancestor of the old and newly selected best header chains.
+            // Only the divergent suffix needs rewriting; the first matching row on the prior
+            // selected chain (at or below the old headersHeight) is the common ancestor of the
+            // old and newly selected best header chains.
             val selectedHeaderRows = newBestHeaderOpt.toSeq.flatMap { tip =>
               val rows = ArrayBuffer.empty[(ByteArrayWrapper, Array[Byte])]
               var current = Option(tip)
               var reachedCommonAncestor = false
               while (current.nonEmpty && !reachedCommonAncestor) {
                 val h = current.get
-                val ids = headerIdsAtHeight(h.height)
-                if (ids.headOption.contains(h.id)) {
+                if (bestHeaderIdAtHeight(h.height).contains(h.id)) {
                   reachedCommonAncestor = true
                 } else {
+                  val ids = headerIdsAtHeight(h.height)
                   rows += (heightIdsKey(h.height) ->
                     (h.id +: ids.filterNot(_ == h.id)).flatMap(idToBytes).toArray)
                   current = typedModifierById[Header](h.parentId)
@@ -311,6 +313,53 @@ trait ErgoHistory
         Success(())
     }
   }).flatten
+
+  /**
+    * Select the surviving non-invalid header with the highest cumulative score after invalidating `invalidatedHeader`
+    * and its descendants. Scans upward above `headersHeight` while contiguous height rows exist (to cover taller
+    * lower-difficulty forks that were not the prior tip) and downward across the fork window (continuing past gaps
+    * until at least one valid header is found). Ties deterministically prefer higher height, then stored row order.
+    */
+  private def bestSurvivingHeader(invalidatedHeader: Header,
+                                  invalidatedIds: Set[ModifierId]): Option[Header] = {
+    val startHeight = {
+      var h = headersHeight
+      while (headerIdsAtHeight(h + 1).nonEmpty) {
+        h += 1
+      }
+      h
+    }
+    val forkWindow = Math.max(nodeSettings.keepVersions, chainSettings.epochLength)
+    val minScanHeight = Math.max(
+      GenesisHeight,
+      Math.min(invalidatedHeader.height - 1, headersHeight - forkWindow)
+    )
+
+    var bestOpt: Option[(Header, BigInt)] = None
+    var h = startHeight
+    var done = false
+    while (h >= GenesisHeight && !done) {
+      val ids = headerIdsAtHeight(h)
+      val validHeaders = ids.iterator
+        .filter(id => !invalidatedIds.contains(id) && isSemanticallyValid(id) != ModifierSemanticValidity.Invalid)
+        .flatMap(id => typedModifierById[Header](id))
+        .toVector
+
+      validHeaders.foreach { header =>
+        val score = scoreOf(header.id).getOrElse(BigInt(0))
+        if (bestOpt.forall { case (_, bestScore) => score > bestScore }) {
+          bestOpt = Some(header -> score)
+        }
+      }
+
+      if (bestOpt.nonEmpty && h <= minScanHeight && (ids.isEmpty || validHeaders.size <= 1)) {
+        done = true
+      } else {
+        h -= 1
+      }
+    }
+    bestOpt.map(_._1)
+  }
 
   /**
     * @return read-only copy of this history

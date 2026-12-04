@@ -86,6 +86,29 @@ class ErgoModifiersCacheSpec extends ErgoCorePropertyTest with OptionValues {
     }
   }
 
+  property("reinserted key is not prematurely evicted by its stale queue entry") {
+    val modifiersCache = new ErgoModifiersCache(2)
+    val (k1, h1) = genCachePair(1)
+    val (k2, h2) = genCachePair(2)
+    val (k3, h3) = genCachePair(3)
+
+    // Put k1, then k2, then remove k1 and reinsert k1 below the cleanup threshold.
+    // k2 is now the oldest live entry and k1 is newer than k2.
+    modifiersCache.put(k1, h1)
+    modifiersCache.put(k2, h2)
+    modifiersCache.remove(k1).value shouldBe h1
+    modifiersCache.put(k1, h1)
+
+    // Adding k3 overflows maxSize=2; cleanOverfull must evict k2, not the reinserted k1.
+    modifiersCache.put(k3, h3)
+    modifiersCache.cleanOverfull()
+
+    modifiersCache.size shouldBe 2
+    modifiersCache.modifierById(k2) shouldBe None
+    modifiersCache.modifierById(k1).value shouldBe h1
+    modifiersCache.modifierById(k3).value shouldBe h3
+  }
+
   property("cache is proposing a reasonable candidate to enhance history") {
     val limit = 25
     val modifiersCache = new ErgoModifiersCache(limit)

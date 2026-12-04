@@ -1,6 +1,7 @@
 package org.ergoplatform.nodeView.history
 
 import org.ergoplatform.consensus.ProgressInfo
+import org.ergoplatform.mining.difficulty.DifficultySerializer
 import org.ergoplatform.modifiers.history.extension.{Extension, ExtensionCandidate}
 import org.ergoplatform.modifiers.history.HeaderChain
 import org.ergoplatform.modifiers.history.header.{Header, PreGenesisHeader}
@@ -11,6 +12,7 @@ import org.ergoplatform.nodeView.state.StateType
 import org.ergoplatform.utils.{ErgoCorePropertyTest, NoShrink}
 import org.ergoplatform.utils.ErgoCoreTestConstants.defaultExtension
 import org.ergoplatform.consensus.ModifierSemanticValidity._
+import scorex.crypto.hash.Digest32
 
 import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
@@ -807,6 +809,83 @@ class VerifyADHistorySpecification extends ErgoCorePropertyTest with NoShrink {
     history.append(deepEnoughHeader).isSuccess shouldBe true
 
     history.bestFullBlockOpt.value shouldBe chain.last
+  }
+
+  property("reportModifierIsInvalid selects surviving best header by cumulative score across height differences") {
+    val initialDiff = BigInt(1000000L)
+    var history = generateHistory(
+      verifyTransactions = true,
+      StateType.Digest,
+      PoPoWBootstrap = false,
+      blocksToKeep = 100,
+      epochLength = 2,
+      useLastEpochs = 1,
+      initialDiffOpt = Some(initialDiff)
+    )
+
+    def appendForkHeader(prev: Option[Header], ts: Long, tag: Byte): Header = {
+      val nBits = prev
+        .map(p => DifficultySerializer.encodeCompactBits(history.requiredDifficultyAfter(p)))
+        .getOrElse(history.chainSettings.initialNBits)
+      val extHash = Digest32 @@ Array.fill(32)(tag)
+      val header = nextHeader(prev, history.difficultyCalculator, extensionHash = extHash,
+        tsOpt = Some(ts), diffBitsOpt = Some(nBits), useRealTs = false)
+      history = history.append(header).get._1
+      header
+    }
+
+    val baseTs = System.currentTimeMillis() - 10000000L
+    val g = appendForkHeader(None, baseTs, 0)
+
+    // Slow fork B: long interval between h1 and h2 lowers difficulty after epoch boundary at h2.
+    val b2 = appendForkHeader(Some(g), baseTs + 1000000L, 1)
+    val b3 = appendForkHeader(Some(b2), b2.timestamp + 120000L, 1)
+    val b4 = appendForkHeader(Some(b3), b3.timestamp + 120000L, 1)
+    val b5 = appendForkHeader(Some(b4), b4.timestamp + 120000L, 1)
+    val b6 = appendForkHeader(Some(b5), b5.timestamp + 120000L, 1)
+
+    // Fast fork A: short interval between h1 and h2 raises difficulty after epoch boundary at h2.
+    val a2 = appendForkHeader(Some(g), baseTs + 1000L, 2)
+    val a3 = appendForkHeader(Some(a2), a2.timestamp + 1000L, 2)
+    val a4 = appendForkHeader(Some(a3), a3.timestamp + 1000L, 2)
+    val c5 = appendForkHeader(Some(a4), a4.timestamp + 1000L, 3)
+
+    // Confirm genuine difficulty and score divergence across the epoch boundary.
+    a3.requiredDifficulty should be > b3.requiredDifficulty
+    val scoreA3 = history.scoreOf(a3.id).value
+    val scoreA4 = history.scoreOf(a4.id).value
+    val scoreB6 = history.scoreOf(b6.id).value
+    scoreA4 should be > scoreB6
+    scoreB6 should be > scoreA3
+
+    // Before invalidation, c5 (height 5) is best header even though b6 sits above it at height 6.
+    history.bestHeaderIdOpt shouldBe Some(c5.id)
+    history.headersHeight shouldBe c5.height
+
+    // Case 1: invalidating c5 leaves shorter-but-heavier a4 (height 4) vs taller-but-lighter b6 (height 6).
+    // Recovery must select a4 by cumulative score rather than taller b6.
+    history = history.reportModifierIsInvalid(
+      c5,
+      ProgressInfo[PM](Some(a4.id), Seq.empty, Seq.empty, Seq.empty)
+    ).get._1
+    history.bestHeaderIdOpt shouldBe Some(a4.id)
+    history.headersHeight shouldBe a4.height
+
+    // Case 2: invalidating a4 leaves a3 (height 3) vs taller b6 (height 6, stored above old headersHeight=4)
+    // with score(b6) > score(a3). Recovery must scan above old headersHeight, select b6, and rewrite
+    // per-height best-chain rows down to the common ancestor (genesis) so no invalidated headers remain selected.
+    history = history.reportModifierIsInvalid(
+      a4,
+      ProgressInfo[PM](Some(a3.id), Seq.empty, Seq.empty, Seq.empty)
+    ).get._1
+    history.bestHeaderIdOpt shouldBe Some(b6.id)
+    history.headersHeight shouldBe b6.height
+    Seq(b2, b3, b4, b5, b6).foreach { bh =>
+      history.bestHeaderIdAtHeight(bh.height) shouldBe Some(bh.id)
+      history.isInBestChain(bh.id) shouldBe true
+    }
+    history.isInBestChain(c5.id) shouldBe false
+    history.isInBestChain(a4.id) shouldBe false
   }
 
 }

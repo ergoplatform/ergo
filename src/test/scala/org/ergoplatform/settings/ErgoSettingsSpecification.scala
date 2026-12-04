@@ -1,7 +1,7 @@
 package org.ergoplatform.settings
 
 import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
-import org.ergoplatform.{P2PKAddress, P2SAddress}
+import org.ergoplatform.{P2PKAddress, Pay2SAddress}
 import org.ergoplatform.mining.groupElemToBytes
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.SortingOption
 import org.ergoplatform.nodeView.state.StateType
@@ -503,7 +503,7 @@ class ErgoSettingsSpecification extends ErgoCorePropertyTest {
     val validPk: ProveDlog = DLogProverInput.random().publicImage
     val validHex = Base16.encode(validPk.pkBytes)
     val validP2pkAddress = initSettings.addressEncoder.toString(P2PKAddress(validPk)(initSettings.addressEncoder))
-    val p2sAddress = initSettings.addressEncoder.toString(P2SAddress(TrueTree)(initSettings.addressEncoder))
+    val p2sAddress = initSettings.addressEncoder.toString(Pay2SAddress(TrueTree)(initSettings.addressEncoder))
     val identityPk = ProveDlog(CryptoConstants.dlogGroup.identity)
     val identityHex = Base16.encode(groupElemToBytes(CryptoConstants.dlogGroup.identity))
     val identityP2pkAddress = initSettings.addressEncoder.toString(P2PKAddress(identityPk)(initSettings.addressEncoder))

@@ -109,10 +109,9 @@ class SnapshotsDb(store: LDBKVStore) extends ScorexLogging {
                     height: Height,
                     expectedRootHash: Array[Byte],
                     manifestDepth: Byte = ManifestSerializer.MainnetManifestDepth): Try[Array[Byte]] = {
-    pullFrom.dumpSnapshot(store, manifestDepth, expectedRootHash).map { manifestId =>
+    pullFrom.dumpSnapshot(store, manifestDepth, expectedRootHash).flatMap { manifestId =>
       val si = readSnapshotsInfo.withNewManifest(height, Digest32 @@ manifestId)
-      writeSnapshotsInfo(si)
-      manifestId
+      writeSnapshotsInfo(si).map(_ => manifestId)
     }
   }
 

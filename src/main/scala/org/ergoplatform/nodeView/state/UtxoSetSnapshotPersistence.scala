@@ -10,7 +10,7 @@ import org.ergoplatform.settings.ErgoSettings
 import org.ergoplatform.serialization.ManifestSerializer
 
 import scala.concurrent.Future
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 
 /**
   * Functions needed for storing UTXO set snapshots and working with them
@@ -62,8 +62,12 @@ trait UtxoSetSnapshotPersistence extends ScorexLogging {
       Future {
         log.info("Started work within future")
         val ft0 = System.currentTimeMillis()
-        dumpSnapshot(height, expectedRootHash)
-        snapshotsDb.pruneSnapshots(ergoSettings.nodeSettings.utxoSettings.storingUtxoSnapshots)
+        dumpSnapshot(height, expectedRootHash) match {
+          case Success(_) =>
+            snapshotsDb.pruneSnapshots(ergoSettings.nodeSettings.utxoSettings.storingUtxoSnapshots)
+          case Failure(e) =>
+            log.warn(s"Skipping snapshot pruning at height $height because snapshot dump failed", e)
+        }
         val ft = System.currentTimeMillis()
         log.info("Work within future finished in: " + (ft - ft0) + " ms.")
       }(scala.concurrent.ExecutionContext.Implicits.global)

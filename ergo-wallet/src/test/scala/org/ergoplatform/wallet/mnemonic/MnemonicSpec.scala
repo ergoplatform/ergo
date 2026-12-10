@@ -17,6 +17,16 @@ class MnemonicSpec
     with ScalaCheckPropertyChecks {
   import org.ergoplatform.wallet.utils.WalletGenerators._
 
+  it should "check recovery checksums independently of seed derivation" in {
+    val prefix = List.fill(11)("abandon").mkString(" ") + " "
+    Mnemonic.hasValidChecksum(SecretString.create(prefix + "about"), "english").get shouldBe true
+    Seq(prefix + "abandon", prefix + "missingword", "abandon").foreach { phrase =>
+      Mnemonic.hasValidChecksum(SecretString.create(phrase), "english").get shouldBe false
+      Mnemonic.toSeed(SecretString.create(phrase)).length shouldBe 64
+    }
+    Mnemonic.hasValidChecksum(SecretString.create(prefix + "about"), "unknown_language").isFailure shouldBe true
+  }
+
   it should "pass https://github.com/trezor/python-mnemonic/blob/master/vectors.json" in {
     val lang = "english"
     val passphrase = "TREZOR"

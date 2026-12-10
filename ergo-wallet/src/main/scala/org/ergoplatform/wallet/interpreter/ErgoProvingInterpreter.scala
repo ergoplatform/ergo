@@ -97,6 +97,11 @@ class ErgoProvingInterpreter(val secretKeys: IndexedSeq[SecretKey],
     new ErgoProvingInterpreter(this.secretKeys, newParams, this.cachedHdPubKeysOpt)
   }
 
+  private[interpreter] def settingsFor(context: BlockchainStateContext): SigmaValidationSettings = context match {
+    case versioned: VersionedBlockchainStateContext => versioned.sigmaValidationSettings
+    case _ => ValidationRules.currentSettings
+  }
+
   def signInputs(unsignedTx: UnsignedErgoLikeTransaction,
                  boxesToSpend: IndexedSeq[ErgoBox],
                  dataBoxes: IndexedSeq[ErgoBox],
@@ -204,7 +209,7 @@ class ErgoProvingInterpreter(val secretKeys: IndexedSeq[SecretKey],
         unsignedTx,
         inpIndex.toShort,
         unsignedInput.extension,
-        ValidationRules.currentSettings,
+        settingsFor(stateContext),
         params.maxBlockCost,
         0L, // initial cost
         activatedScriptVersion
@@ -246,7 +251,7 @@ class ErgoProvingInterpreter(val secretKeys: IndexedSeq[SecretKey],
       val spendingTransaction = tx
       val selfIndex: Int = idx
       val extension: ContextExtension = input.spendingProof.extension
-      val validationSettings: SigmaValidationSettings = ValidationRules.currentSettings
+      val validationSettings: SigmaValidationSettings = settingsFor(stateContext)
       val costLimit: Long = params.maxBlockCost
       val initCost: Long = 0
 

@@ -144,4 +144,71 @@ class ErgoProvingInterpreterSpec
     thb.publicHints(0).hints.size shouldBe 1
   }
 
+  it should "propagate active validation settings from VersionedBlockchainStateContext in commitments and hints" in {
+    val secretKey = obtainSecretKey()
+    val observed = scala.collection.mutable.ArrayBuffer.empty[sigma.validation.SigmaValidationSettings]
+    val prover = new ErgoProvingInterpreter(IndexedSeq(secretKey), parameters) {
+      override def generateCommitments(ergoTree: ErgoTree, ctx: CTX): HintsBag = {
+        observed += ctx.validationSettings
+        super.generateCommitments(ergoTree, ctx)
+      }
+
+      override def bagForMultisig(context: CTX,
+                                  ergoTree: ErgoTree,
+                                  proof: Array[Byte],
+                                  realSecretsToExtract: Seq[SigmaBoolean],
+                                  simulatedSecretsToExtract: Seq[SigmaBoolean]): HintsBag = {
+        observed += context.validationSettings
+        super.bagForMultisig(context, ergoTree, proof, realSecretsToExtract, simulatedSecretsToExtract)
+      }
+    }
+
+    val pk = prover.hdPubKeys.head.key
+    val candidate = new ErgoBoxCandidate(1000000L, ErgoTree.fromSigmaBoolean(pk), 0)
+    val txId = ModifierId @@ Base16.encode(Array.fill[Byte](32)(1))
+    val inputBox = candidate.toBox(txId, 0)
+    val unsignedTx = new UnsignedErgoLikeTransaction(
+      IndexedSeq(new UnsignedInput(inputBox.id, ContextExtension.empty)),
+      IndexedSeq.empty,
+      IndexedSeq(candidate)
+    )
+
+    val defaults = stateContext.sigmaValidationSettings
+    val enabledRuleId = defaults.iterator.collectFirst {
+      case (id, (_, sigma.validation.EnabledRule)) => id
+    }.get
+    val customSettings = defaults.updated(enabledRuleId, sigma.validation.DisabledRule)
+    customSettings should not be defaults
+
+    val versionedContext = new VersionedBlockchainStateContext {
+      override val sigmaValidationSettings = customSettings
+      override def sigmaLastHeaders = stateContext.sigmaLastHeaders
+      override def previousStateDigest = stateContext.previousStateDigest
+      override def sigmaPreHeader = stateContext.sigmaPreHeader
+    }
+    val plainContext = new org.ergoplatform.sdk.wallet.protocol.context.BlockchainStateContext {
+      override def sigmaLastHeaders = stateContext.sigmaLastHeaders
+      override def previousStateDigest = stateContext.previousStateDigest
+      override def sigmaPreHeader = stateContext.sigmaPreHeader
+    }
+
+    prover.settingsFor(versionedContext) shouldBe customSettings
+    prover.settingsFor(plainContext) shouldBe org.ergoplatform.validation.ValidationRules.currentSettings
+
+    val signedTx = prover.sign(unsignedTx, IndexedSeq(inputBox), IndexedSeq.empty, versionedContext).get
+
+    observed.clear()
+    prover.generateCommitmentsFor(unsignedTx, IndexedSeq(inputBox), IndexedSeq.empty, versionedContext).get
+    prover.bagForTransaction(signedTx, IndexedSeq(inputBox), IndexedSeq.empty, versionedContext, Seq(pk), Nil)
+    observed.toSeq shouldBe Seq(customSettings, customSettings)
+
+    observed.clear()
+    prover.generateCommitmentsFor(unsignedTx, IndexedSeq(inputBox), IndexedSeq.empty, plainContext).get
+    prover.bagForTransaction(signedTx, IndexedSeq(inputBox), IndexedSeq.empty, plainContext, Seq(pk), Nil)
+    observed.toSeq shouldBe Seq(
+      org.ergoplatform.validation.ValidationRules.currentSettings,
+      org.ergoplatform.validation.ValidationRules.currentSettings
+    )
+  }
+
 }

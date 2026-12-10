@@ -62,6 +62,21 @@ object Mnemonic {
   val Pbkdf2Iterations = 2048 // number of iteration specified in BIP39 standard.
   val Pbkdf2KeyLength = 512
 
+  /** Interactive restore preflight. An intentional nonstandard sentence remains recoverable. */
+  def hasValidChecksum(mnemonic: SecretString, language: String): Try[Boolean] = WordList.load(language).map { list =>
+    val words = normalize(ArrayCharSequence(mnemonic.getData()), NFKD).split(" ", -1)
+    val indices = words.map(word => list.words.indexOf(word))
+    try {
+      MnemonicSentenceSizes.contains(indices.length) && indices.forall(_ >= 0) && {
+        val bits = indices.foldLeft(BitVector.empty)((acc, i) => acc ++ BitVector.fromInt(i, BitsGroupSize))
+        val checksumBits = indices.length / 3
+        val entropy = bits.dropRight(checksumBits).toByteArray
+        try bits.takeRight(checksumBits) == BitVector(scorex.crypto.hash.Sha256.hash(entropy)).take(checksumBits)
+        finally java.util.Arrays.fill(entropy, 0.toByte)
+      }
+    } finally java.util.Arrays.fill(indices, 0)
+  }
+
   /**
     * Converts mnemonic phrase to seed it was derived from.
     * After normalizing the inputs, erases `passOpt` if present.

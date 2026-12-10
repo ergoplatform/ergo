@@ -359,6 +359,11 @@ class ErgoWalletServiceImpl(override val ergoSettings: ErgoSettings) extends Erg
     if (settings.nodeSettings.isFullBlocksPruned) {
       Failure(new IllegalArgumentException("Unable to restore wallet when pruning is enabled"))
     } else {
+      Mnemonic.hasValidChecksum(mnemonic, settings.walletSettings.mnemonicPhraseLanguage) match {
+        case Success(false) => log.warn("Recovery phrase failed the configured BIP39 wordlist or checksum. Verify the first derived address.")
+        case Failure(_) => log.warn("Recovery phrase wordlist unavailable. Verify the first derived address.")
+        case _ =>
+      }
       Try(JsonSecretStorage.restore(mnemonic, mnemonicPassOpt, walletPass, settings.walletSettings.secretStorage, usePre1627KeyDerivation))
         .flatMap { secretStorage =>
           // remove old wallet state, see https://github.com/ergoplatform/ergo/issues/1313

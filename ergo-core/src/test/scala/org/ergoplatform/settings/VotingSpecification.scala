@@ -53,6 +53,34 @@ class VotingSpecification extends ErgoCorePropertyTest {
 
   val emptyParameters = Parameters(0, Map.empty, ErgoValidationSettingsUpdate.empty)
 
+  property("digest recovery preserves the opening vote through the next epoch") {
+    val amount = 1000000
+    val p = Parameters(2, Map(StorageFeeFactorIncrease -> amount, BlockVersion -> 0), proposedUpdate)
+    val start = new ErgoStateContext(Seq.empty, None, genesisStateDigest, p,
+      validationSettingsNoIl, VotingData.empty)(updSettings)
+    val votes = Array(StorageFeeFactorIncrease, NoParameter, NoParameter)
+    val opening = defaultHeaderGen.sample.get.copy(height = 2, votes = votes, version = 0.toByte)
+    val uninterrupted = process(start, p, opening).get
+    val preceding = opening.copy(height = 1, votes = Array.fill(3)(NoParameter))
+    val recovered = ErgoStateContext.recover(genesisStateDigest,
+      uninterrupted.lastExtensionOpt.get, Seq(preceding, opening))(updSettings).get
+    recovered.votingData shouldBe uninterrupted.votingData
+    recovered.votingData.epochVotes.toSeq shouldBe Seq(StorageFeeFactorIncrease -> 1)
+
+    val next = opening.copy(height = 3)
+    val expected = Parameters(4, p.parametersTable.updated(StorageFeeFactorIncrease,
+      amount + StorageFeeFactorStep), proposedUpdate)
+    val boundary = opening.copy(height = 4, votes = Array.fill(3)(NoParameter))
+    val results = Seq(uninterrupted, recovered).map { context =>
+      val voted = context.appendHeader(next).get
+      voted.votingData.epochVotes.toSeq shouldBe Seq(StorageFeeFactorIncrease -> 2)
+      process(voted, expected, boundary).get
+    }
+    results.last.currentParameters.parametersTable shouldBe results.head.currentParameters.parametersTable
+    results.last.validationSettings shouldBe results.head.validationSettings
+    results.last.votingData shouldBe results.head.votingData
+  }
+
   property("correct rule ids") {
     rulesSpec foreach { r =>
       r._1 < sigma.validation.ValidationRules.FirstRuleId shouldBe true

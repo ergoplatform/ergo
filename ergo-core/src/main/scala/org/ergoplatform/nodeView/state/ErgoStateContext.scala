@@ -266,8 +266,7 @@ class ErgoStateContext(val lastHeaders: Seq[Header],
           processExtension(extension, header, forkVote)(state).map { processed =>
             val params = processed._1
             val extractedValidationSettings = processed._2
-            val proposedVotes = votes.map(_ -> 1)
-            val newVoting = VotingData(proposedVotes)
+            val newVoting = VotingData.fromEpochHeader(headerVotes)
             new ErgoStateContext(newHeaders, extensionOpt, genesisStateDigest, params,
               extractedValidationSettings, newVoting)(chainSettings)
           }
@@ -395,7 +394,7 @@ object ErgoStateContext {
       Parameters.parseExtension(currentHeader.height, extension).flatMap { params =>
         ErgoValidationSettings.parseExtension(extension).map { validationSettings =>
           new ErgoStateContext(lastHeaders.reverse, Some(extension), genesisStateDigest, params,
-            validationSettings, VotingData.empty)(chainSettings)
+            validationSettings, VotingData.fromEpochHeader(currentHeader.votes))(chainSettings)
         }
       }
     } else {

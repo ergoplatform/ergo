@@ -60,9 +60,12 @@ object AES {
   private def deriveEncryptionKeySpec(pass: Array[Char], salt: Array[Byte])
                                      (settings: EncryptionSettings): SecretKeySpec = {
     val pbeSpec = new PBEKeySpec(pass, salt, settings.c, settings.dkLen)
-    val skf = SecretKeyFactory.getInstance(s"PBKDF2With${settings.prf}")
-    val encryptionKey = skf.generateSecret(pbeSpec).getEncoded
-    new SecretKeySpec(encryptionKey, CipherAlgo)
+    try {
+      val skf = SecretKeyFactory.getInstance(s"PBKDF2With${settings.prf}")
+      val encryptionKey = skf.generateSecret(pbeSpec).getEncoded
+      try new SecretKeySpec(encryptionKey, CipherAlgo)
+      finally java.util.Arrays.fill(encryptionKey, 0.toByte)
+    } finally pbeSpec.clearPassword()
   }
 
 }

@@ -26,6 +26,25 @@ class DifficultyAdjustmentSpecification extends ErgoCorePropertyTest {
 
   val control = new DifficultyAdjustment(chainSettingsMod())
 
+  property("mainnet EIP-37 settings and first activated retarget use the same epoch") {
+    val epoch = DifficultyAdjustment.MainnetEip37EpochLength
+    DifficultyAdjustment.validEpochSetting(true, Some(epoch), 8) shouldBe true
+    DifficultyAdjustment.validEpochSetting(true, Some(127), 8) shouldBe false
+    DifficultyAdjustment.validEpochSetting(true, None, 8) shouldBe false
+    DifficultyAdjustment.validEpochSetting(false, None, 8) shouldBe true
+    val diff = BigInt(1024)
+    val sample = defaultHeaderGen.sample.get.copy(nBits = DifficultySerializer.encodeCompactBits(diff))
+    val heights = control.previousHeightsRequiredForRecalculation(844673, epoch)
+    heights.last shouldBe 844672
+    def retarget(intervalMillis: Long): BigInt = {
+      val headers = heights.map(h => sample.copy(height = h, timestamp = h.toLong * intervalMillis))
+      control.eip37Calculate(headers, epoch)
+    }
+    retarget(DesiredInterval.toMillis) shouldBe diff
+    retarget(DesiredInterval.toMillis / 8) shouldBe diff * 3 / 2
+    retarget(DesiredInterval.toMillis * 8) shouldBe diff / 2
+  }
+
   property("nextRecalculationHeight vectors") {
     val epochLength = 128
     control.nextRecalculationHeight(926976, epochLength) shouldBe 926977

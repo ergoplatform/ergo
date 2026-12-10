@@ -16,6 +16,31 @@ class ErgoSettingsSpecification extends ErgoCorePropertyTest {
   import org.ergoplatform.utils.ErgoNodeTestConstants.settings
   val initSettings: ErgoSettings = settings
 
+  property("custom profiles accept a unit EIP-37 epoch") {
+    val config = ConfigFactory.parseString("ergo.networkType = devnet\nergo.chain.eip37EpochLength = 1")
+      .withFallback(ConfigFactory.load())
+    val loaded = ErgoSettingsReader.fromConfig(config)
+    loaded.networkType.isMainNet shouldBe false
+    loaded.chainSettings.eip37EpochLength shouldBe Some(1)
+  }
+
+  property("mainnet activated retarget uses the protocol epoch throughout the history consumer") {
+    val fixture = settings.copy(networkType = NetworkType.MainNet,
+      chainSettings = settings.chainSettings.copy(eip37EpochLength = None))
+    val sample = org.ergoplatform.utils.generators.ErgoCoreGenerators.defaultHeaderGen.sample.get
+      .copy(nBits = org.ergoplatform.mining.difficulty.DifficultySerializer.encodeCompactBits(BigInt(1024)))
+    def at(height: Int) = sample.copy(height = height, timestamp = height.toLong * fixture.chainSettings.blockInterval.toMillis)
+    val history = new org.ergoplatform.nodeView.history.ErgoHistory
+      with org.ergoplatform.nodeView.history.storage.modifierprocessors.EmptyBlockSectionProcessor {
+      override protected val settings = fixture
+      override val historyStorage = null
+      override val powScheme = fixture.chainSettings.powScheme
+      override def isInBestChain(parent: org.ergoplatform.modifiers.history.header.Header): Boolean = true
+      override def bestHeaderAtHeight(height: Int): Option[org.ergoplatform.modifiers.history.header.Header] = Some(at(height))
+    }
+    history.requiredDifficultyAfter(at(844672)) shouldBe BigInt(1024)
+  }
+
   private val txCostLimit     = initSettings.nodeSettings.maxTransactionCost
   private val txSizeLimit     = initSettings.nodeSettings.maxTransactionSize
 

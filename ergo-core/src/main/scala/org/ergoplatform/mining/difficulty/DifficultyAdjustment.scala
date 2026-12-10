@@ -153,5 +153,10 @@ class DifficultyAdjustment(val chainSettings: ChainSettings) extends ScorexLoggi
 }
 
 object DifficultyAdjustment {
+  val MainnetEip37EpochLength: Int = 128
+
+  def validEpochSetting(mainnet: Boolean, configured: Option[Int], sampleCount: Int): Boolean =
+    sampleCount > 1 && configured.forall(n => n > 0 && n.toLong * sampleCount < Int.MaxValue) &&
+      (!mainnet || configured.contains(MainnetEip37EpochLength))
   val PrecisionConstant: Int = 1000000000
 }

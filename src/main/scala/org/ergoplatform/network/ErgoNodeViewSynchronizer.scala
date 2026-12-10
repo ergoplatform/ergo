@@ -1496,6 +1496,10 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     networkControllerRef ! PenalizePeer(peer.connectionId.remoteAddress, PenaltyType.MisbehaviorPenalty)
   }
 
+  protected def penalizeInvalidBlockPeer(peer: ConnectedPeer): Unit = {
+    networkControllerRef ! PenalizePeer(peer.connectionId.remoteAddress, PenaltyType.InvalidBlockPenalty)
+  }
+
   override protected def penalizeMaliciousPeer(peer: ConnectedPeer): Unit = {
     networkControllerRef ! PenalizePeer(peer.connectionId.remoteAddress, PenaltyType.PermanentPenalty)
   }
@@ -1704,6 +1708,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
       dropMinedHeld(modId)
       deliveryTracker.setHeld(modId, modTypeId)
 
+    case RecoverableFailedModification(BlockTransactions.modifierTypeId, modId, e) =>
+      logger.debug(s"Retrying block transactions $modId after full-block validation failed", e)
+      deliveryTracker.getSource(modId, BlockTransactions.modifierTypeId).foreach(penalizeInvalidBlockPeer)
+      deliveryTracker.setUnknown(modId, BlockTransactions.modifierTypeId)
+
     case RecoverableFailedModification(modTypeId, modId, e) =>
       logger.debug(s"Setting recoverable failed modifier $modId as Unknown", e)
       e match {
@@ -1728,6 +1737,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
       logger.debug(s"Invalidating syntactically failed modifier $modId", e)
       dropMinedContaining(modId)
       deliveryTracker.setInvalid(modId, modTypeId).foreach(penalizeMisbehavingPeer)
+
+    case SemanticallyFailedModification(BlockTransactions.modifierTypeId, modId, e) =>
+      logger.debug(s"Invalidating block transactions $modId after recovery attempts", e)
+      dropMinedContaining(modId)
+      deliveryTracker.setInvalid(modId, BlockTransactions.modifierTypeId).foreach(penalizeInvalidBlockPeer)
 
     case SemanticallyFailedModification(modTypeId, modId, e) =>
       logger.debug(s"Invalidating semantically failed modifier $modId", e)

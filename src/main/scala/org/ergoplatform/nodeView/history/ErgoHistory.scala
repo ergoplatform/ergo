@@ -118,6 +118,26 @@ trait ErgoHistory
     }
   }
 
+  def recoverBlockTransactions(failedBlock: ErgoFullBlock,
+                               lastAppliedId: ModifierId,
+                               unappliedBlocks: Seq[BlockSection]
+                              ): Try[(ErgoHistory, ProgressInfo[BlockSection])] = synchronized {
+    val transactionsId = failedBlock.header.transactionsId
+    val bestChainRows = unappliedBlocks.map(b =>
+      FullBlockProcessor.chainStatusKey(b.id) -> FullBlockProcessor.NonBestChainMarker).toArray
+    val bestFullRow = BestFullBlockKey -> idToBytes(lastAppliedId)
+    val recovery = ProgressInfo[BlockSection](
+      None,
+      Seq.empty,
+      Seq.empty,
+      Seq(BlockTransactions.modifierTypeId -> transactionsId)
+    )
+
+    historyStorage.remove(Array(validityKey(transactionsId)), Array(transactionsId)).flatMap { _ =>
+      historyStorage.insert(bestChainRows :+ bestFullRow, BlockSection.emptyArray)
+    }.map(_ => this -> recovery)
+  }
+
   /**
     * Mark modifier and all modifiers in child chains as invalid
     *

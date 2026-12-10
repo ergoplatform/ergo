@@ -24,6 +24,10 @@ object PenaltyType {
     override val penaltyScore: Int = 25
   }
 
+  case object InvalidBlockPenalty extends PenaltyType {
+    override val penaltyScore: Int = 400
+  }
+
   case object PermanentPenalty extends PenaltyType {
     override val penaltyScore: Int = 1000000000
     override val isPermanent: Boolean = true

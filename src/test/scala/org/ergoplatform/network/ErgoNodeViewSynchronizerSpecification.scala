@@ -28,7 +28,7 @@ import org.ergoplatform.wallet.utils.FileUtils
 import org.scalacheck.Gen
 import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.should.Matchers
-import scorex.core.network.ModifiersStatus.{Held, Received, Requested, Unknown}
+import scorex.core.network.ModifiersStatus.{Held, Invalid, Received, Requested, Unknown}
 import scorex.core.network.NetworkController.ReceivableMessages.{PenalizePeer, SendToNetwork}
 import org.ergoplatform.network.message._
 import org.ergoplatform.network.peer.{PeerInfo, PenaltyType}
@@ -512,6 +512,48 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
         deliveryTracker.status(canonical.id, canonical.modifierTypeId, Seq.empty) shouldBe Received
       }
       ncProbe.expectNoMessage(300.millis)
+    }
+  }
+
+  property("NodeViewSynchronizer: invalid block transactions penalize their supplier and become downloadable") {
+    withFixture2 { ctx =>
+      import ctx._
+
+      val transactionsId = modifierIdGen.sample.get
+      deliveryTracker.setRequested(BlockTransactions.modifierTypeId, transactionsId, peer)(_ => Cancellable.alreadyCancelled)
+      deliveryTracker.setReceived(transactionsId, BlockTransactions.modifierTypeId, peer)
+      synchronizerMockRef ! RecoverableFailedModification(
+        BlockTransactions.modifierTypeId,
+        transactionsId,
+        new Exception("invalid candidate")
+      )
+
+      PenaltyType.InvalidBlockPenalty.penaltyScore shouldBe 400
+      ncProbe.fishForMessage(3.seconds) {
+        case PenalizePeer(address, PenaltyType.InvalidBlockPenalty)
+          if address == peer.connectionId.remoteAddress => true
+        case _ => false
+      }
+      eventually {
+        deliveryTracker.status(transactionsId, BlockTransactions.modifierTypeId, Seq.empty) shouldBe Unknown
+      }
+
+      val finalId = modifierIdGen.sample.get
+      deliveryTracker.setRequested(BlockTransactions.modifierTypeId, finalId, peer)(_ => Cancellable.alreadyCancelled)
+      deliveryTracker.setReceived(finalId, BlockTransactions.modifierTypeId, peer)
+      synchronizerMockRef ! SemanticallyFailedModification(
+        BlockTransactions.modifierTypeId,
+        finalId,
+        new Exception("final invalid candidate")
+      )
+      ncProbe.fishForMessage(3.seconds) {
+        case PenalizePeer(address, PenaltyType.InvalidBlockPenalty)
+          if address == peer.connectionId.remoteAddress => true
+        case _ => false
+      }
+      eventually {
+        deliveryTracker.status(finalId, BlockTransactions.modifierTypeId, Seq.empty) shouldBe Invalid
+      }
     }
   }
 

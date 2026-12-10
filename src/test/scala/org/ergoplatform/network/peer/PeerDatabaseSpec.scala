@@ -10,14 +10,16 @@ import scala.concurrent.duration._
 
 class PeerDatabaseSpec extends ErgoCorePropertyTest {
 
-  private def freshPeerDatabase: PeerDatabase = {
+  private def freshPeerDatabase: PeerDatabase = freshPeerDatabase(30)
+
+  private def freshPeerDatabase(penaltyScoreThreshold: Int): PeerDatabase = {
     val dir            = Files.createTempDirectory("peer-db-spec").toString
     val peerDbSettings = settings.copy(
       directory = dir,
       scorexSettings = settings.scorexSettings.copy(
         network = settings.scorexSettings.network.copy(
           penaltySafeInterval = 500.millis,
-          penaltyScoreThreshold = 30
+          penaltyScoreThreshold = penaltyScoreThreshold
         )
       )
     )
@@ -44,6 +46,25 @@ class PeerDatabaseSpec extends ErgoCorePropertyTest {
     var banned   = false
     while (!banned && System.currentTimeMillis() < deadline) {
       banned = db.penalize(address, PenaltyType.SpamPenalty)
+      Thread.sleep(5)
+    }
+    banned shouldBe true
+  }
+
+  property("invalid block penalty should accumulate to a temporal ban") {
+    val db = freshPeerDatabase(penaltyScoreThreshold = 500)
+    val address = new InetSocketAddress("192.0.2.3", 9030)
+    val penalty = PenaltyType.InvalidBlockPenalty
+    penalty.penaltyScore shouldBe 400
+
+    db.penalize(address, penalty) shouldBe false
+    db.penaltyScore(address) shouldBe 400
+    penalty.isPermanent shouldBe false
+
+    val deadline = System.currentTimeMillis() + 10000
+    var banned = false
+    while (!banned && System.currentTimeMillis() < deadline) {
+      banned = db.penalize(address, penalty)
       Thread.sleep(5)
     }
     banned shouldBe true

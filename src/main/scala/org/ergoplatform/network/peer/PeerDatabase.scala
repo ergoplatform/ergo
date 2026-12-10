@@ -167,21 +167,14 @@ final class PeerDatabase(settings: ErgoSettings) extends ScorexLogging {
   }
 
   private def penaltyScore(penaltyType: PenaltyType): Int =
-    penaltyType match {
-      case PenaltyType.NonDeliveryPenalty =>
-        PenaltyType.NonDeliveryPenalty.penaltyScore
-      case PenaltyType.MisbehaviorPenalty =>
-        PenaltyType.MisbehaviorPenalty.penaltyScore
-      case PenaltyType.SpamPenalty =>
-        PenaltyType.SpamPenalty.penaltyScore
-      case PenaltyType.PermanentPenalty =>
-        PenaltyType.PermanentPenalty.penaltyScore
-    }
+    penaltyType.penaltyScore
 
   private def penaltyDuration(penalty: PenaltyType): Long =
     penalty match {
       case PenaltyType.NonDeliveryPenalty | PenaltyType.MisbehaviorPenalty |
           PenaltyType.SpamPenalty =>
+        settings.scorexSettings.network.temporalBanDuration.toMillis
+      case PenaltyType.InvalidBlockPenalty =>
         settings.scorexSettings.network.temporalBanDuration.toMillis
       case PenaltyType.PermanentPenalty =>
         (360 * 10).days.toMillis

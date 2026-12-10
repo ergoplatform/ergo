@@ -6,7 +6,7 @@ import org.ergoplatform.{CriticalSystemException, ErgoApp}
 import org.ergoplatform.consensus.ProgressInfo
 import org.ergoplatform.core._
 import org.ergoplatform.modifiers.history.header.Header
-import org.ergoplatform.modifiers.history.{ADProofs, HistoryModifierSerializer}
+import org.ergoplatform.modifiers.history.{ADProofs, BlockTransactions, HistoryModifierSerializer}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
 import org.ergoplatform.modifiers.transaction.TooHighCostError
 import org.ergoplatform.modifiers.{BlockSection, ErgoFullBlock, NetworkObjectTypeId, TransactionsCarryingBlockSection}
@@ -63,6 +63,10 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
   private val headersCache = new ErgoModifiersCache(8192)
 
   private val modifiersCache = new ErgoModifiersCache(384)
+
+  private[nodeView] val blockTransactionsRecoveryAttempts = mutable.Map.empty[ModifierId, Int]
+  private[nodeView] val deferredBlockTransactions = mutable.Set.empty[ModifierId]
+  private val MaxBlockTransactionsRecoveryAttempts = 3
 
   /**
     * The main data structure a node software is taking care about, a node view consists
@@ -256,37 +260,140 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
         f
       case (success@Success(updateInfo), modToApply) =>
         if (updateInfo.failedMod.isEmpty) {
-          val chainTipOpt = history.estimatedTip()
-          // todo: make cleaner ADProofs dump instead of pmodModify , see https://github.com/ergoplatform/ergo/issues/2413
-          updateInfo.state.applyModifier(modToApply, chainTipOpt)(lm => pmodModify(lm.pmod, local = true)) match {
-            case Success(stateAfterApply) =>
-              history.reportModifierIsValid(modToApply).map { newHis =>
-                if (modToApply.modifierTypeId == ErgoFullBlock.modifierTypeId) {
-                  val fullBlock = modToApply.asInstanceOf[ErgoFullBlock]
-                  val txIds = fullBlock.blockTransactions.transactions.map(_.id)
-                  val event = if (local) {
-                    LocalBlockApplied(fullBlock.header, txIds)
-                  } else {
-                    RemoteBlockApplied(fullBlock.header, txIds)
-                  }
-                  context.system.eventStream.publish(event)
-                }
-                UpdateInformation(newHis, stateAfterApply, None, None, updateInfo.suffix :+ modToApply)
-              }
-            case Failure(e) =>
-              log.warn(s"Invalid modifier! Typeid: ${modToApply.modifierTypeId} id: ${modToApply.id} ", e)
-              history.reportModifierIsInvalid(modToApply, progressInfo).map { case (newHis, newProgressInfo) =>
-                context.system.eventStream.publish(SemanticallyFailedModification(modToApply.modifierTypeId, modToApply.id, e))
-                ErgoNodeViewHolder.extractFailedTxId(e).foreach { txId =>
-                  log.warn(s"Removing transaction $txId which caused the block validation failure from the mempool")
-                  val updatedPool = memoryPool().invalidate(txId)
-                  updateNodeView(updatedMempool = Some(updatedPool))
-                  context.system.eventStream.publish(FailedOnRecheckTransaction(txId, new Exception("Became invalid")))
-                }
-                UpdateInformation(newHis, updateInfo.state, Some(modToApply), Some(newProgressInfo), updateInfo.suffix)
-              }
-          }
-        } else success
+          applyModifierAndReport(updateInfo, modToApply, history, progressInfo, suffixTrimmed, local)
+        } else {
+          success
+        }
+    }
+  }
+
+  /** Applies one modifier to state and reports success or failure. */
+  private[nodeView] def applyModifierAndReport(updateInfo: UpdateInformation,
+                                               modToApply: BlockSection,
+                                               history: ErgoHistory,
+                                               progressInfo: ProgressInfo[BlockSection],
+                                               suffixTrimmed: IndexedSeq[BlockSection],
+                                               local: Boolean): Try[UpdateInformation] = {
+    val chainTipOpt = history.estimatedTip()
+    // todo: make cleaner ADProofs dump instead of pmodModify , see https://github.com/ergoplatform/ergo/issues/2413
+    updateInfo.state.applyModifier(modToApply, chainTipOpt)(lm => pmodModify(lm.pmod, local = true)) match {
+      case Success(stateAfterApply) =>
+        reportModifierApplied(updateInfo, modToApply, stateAfterApply, history, local)
+      case Failure(e) =>
+        reportModifierFailure(updateInfo, modToApply, e, history, progressInfo, suffixTrimmed, local)
+    }
+  }
+
+  /** Marks a successfully applied modifier valid and publishes full-block application events. */
+  private[nodeView] def reportModifierApplied(updateInfo: UpdateInformation,
+                                              modToApply: BlockSection,
+                                              stateAfterApply: State,
+                                              history: ErgoHistory,
+                                              local: Boolean): Try[UpdateInformation] = {
+    history.reportModifierIsValid(modToApply).map { newHis =>
+      modToApply match {
+        case fullBlock: ErgoFullBlock => publishFullBlockApplied(fullBlock, local)
+        case _ =>
+      }
+      UpdateInformation(newHis, stateAfterApply, None, None, updateInfo.suffix :+ modToApply)
+    }
+  }
+
+  /** Clears full-block recovery metadata and publishes local or remote application events. */
+  private[nodeView] def publishFullBlockApplied(fullBlock: ErgoFullBlock, local: Boolean): Unit = {
+    blockTransactionsRecoveryAttempts.remove(fullBlock.header.transactionsId)
+    if (deferredBlockTransactions.remove(fullBlock.header.transactionsId)) {
+      context.system.eventStream.publish(SyntacticallySuccessfulModifier(
+        BlockTransactions.modifierTypeId,
+        fullBlock.header.transactionsId
+      ))
+    }
+    val txIds = fullBlock.blockTransactions.transactions.map(_.id)
+    val event = if (local) {
+      LocalBlockApplied(fullBlock.header, txIds)
+    } else {
+      RemoteBlockApplied(fullBlock.header, txIds)
+    }
+    context.system.eventStream.publish(event)
+  }
+
+  /** Chooses bounded transaction-section recovery or final invalidation for a failed modifier. */
+  private[nodeView] def reportModifierFailure(updateInfo: UpdateInformation,
+                                              modToApply: BlockSection,
+                                              error: Throwable,
+                                              history: ErgoHistory,
+                                              progressInfo: ProgressInfo[BlockSection],
+                                              suffixTrimmed: IndexedSeq[BlockSection],
+                                              local: Boolean): Try[UpdateInformation] = {
+    log.warn(s"Invalid modifier! Typeid: ${modToApply.modifierTypeId} id: ${modToApply.id} ", error)
+    modToApply match {
+      case fb: ErgoFullBlock
+        if !local && blockTransactionsRecoveryAttempts.getOrElse(fb.header.transactionsId, 0) <
+          MaxBlockTransactionsRecoveryAttempts =>
+        recoverFullBlock(updateInfo, fb, error, history, progressInfo, suffixTrimmed)
+      case _ =>
+        invalidateModifier(updateInfo, modToApply, error, history, progressInfo, local)
+    }
+  }
+
+  /** Removes a failed transaction section and prepares a same-ID recovery download. */
+  private[nodeView] def recoverFullBlock(updateInfo: UpdateInformation,
+                                         failedBlock: ErgoFullBlock,
+                                         error: Throwable,
+                                         history: ErgoHistory,
+                                         progressInfo: ProgressInfo[BlockSection],
+                                         suffixTrimmed: IndexedSeq[BlockSection]): Try[UpdateInformation] = {
+    val transactionsId = failedBlock.header.transactionsId
+    val attempts = blockTransactionsRecoveryAttempts.getOrElse(transactionsId, 0) + 1
+    blockTransactionsRecoveryAttempts.update(transactionsId, attempts)
+    deferredBlockTransactions.remove(transactionsId)
+    val appliedInThisPass = updateInfo.suffix.length - suffixTrimmed.length
+    val unappliedBlocks = progressInfo.toApply.drop(appliedInThisPass)
+    val lastAppliedId = versionToId(updateInfo.state.version)
+    history.recoverBlockTransactions(failedBlock, lastAppliedId, unappliedBlocks).map {
+      case (newHis, newProgressInfo) =>
+        context.system.eventStream.publish(RecoverableFailedModification(
+          BlockTransactions.modifierTypeId,
+          transactionsId,
+          error
+        ))
+        UpdateInformation(newHis, updateInfo.state, Some(failedBlock), Some(newProgressInfo), updateInfo.suffix)
+    }
+  }
+
+  /** Marks a failed modifier invalid and performs related event and mempool cleanup. */
+  private[nodeView] def invalidateModifier(updateInfo: UpdateInformation,
+                                           failedModifier: BlockSection,
+                                           error: Throwable,
+                                           history: ErgoHistory,
+                                           progressInfo: ProgressInfo[BlockSection],
+                                           local: Boolean): Try[UpdateInformation] = {
+    failedModifier match {
+      case fb: ErgoFullBlock =>
+        blockTransactionsRecoveryAttempts.remove(fb.header.transactionsId)
+        deferredBlockTransactions.remove(fb.header.transactionsId)
+        if (!local) {
+          context.system.eventStream.publish(SemanticallyFailedModification(
+            BlockTransactions.modifierTypeId,
+            fb.header.transactionsId,
+            error
+          ))
+        }
+      case _ =>
+    }
+    history.reportModifierIsInvalid(failedModifier, progressInfo).map { case (newHis, newProgressInfo) =>
+      context.system.eventStream.publish(SemanticallyFailedModification(
+        failedModifier.modifierTypeId,
+        failedModifier.id,
+        error
+      ))
+      ErgoNodeViewHolder.extractFailedTxId(error).foreach { txId =>
+        log.warn(s"Removing transaction $txId which caused the block validation failure from the mempool")
+        val updatedPool = memoryPool().invalidate(txId)
+        updateNodeView(updatedMempool = Some(updatedPool))
+        context.system.eventStream.publish(FailedOnRecheckTransaction(txId, new Exception("Became invalid")))
+      }
+      UpdateInformation(newHis, updateInfo.state, Some(failedModifier), Some(newProgressInfo), updateInfo.suffix)
     }
   }
 
@@ -556,7 +663,11 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
         history().append(pmod) match {
           case Success((historyBeforeStUpdate, progressInfo)) =>
             log.debug(s"Going to apply modifications to the state: $progressInfo , to apply: ")
-            context.system.eventStream.publish(SyntacticallySuccessfulModifier(pmod.modifierTypeId, pmod.id))
+            if (pmod.modifierTypeId == BlockTransactions.modifierTypeId && progressInfo.toApply.nonEmpty) {
+              deferredBlockTransactions += pmod.id
+            } else {
+              context.system.eventStream.publish(SyntacticallySuccessfulModifier(pmod.modifierTypeId, pmod.id))
+            }
 
             if (progressInfo.toApply.nonEmpty) {
               val (newHistory, newStateTry, blocksApplied) =

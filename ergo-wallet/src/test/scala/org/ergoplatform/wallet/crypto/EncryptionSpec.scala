@@ -42,4 +42,28 @@ class EncryptionSpec
       }
     }
   }
+
+  property("AES key derivation preserves caller buffers across cleanup and fails cleanly on invalid PRF") {
+    val settings = org.ergoplatform.sdk.wallet.settings.EncryptionSettings("HmacSHA256", 4096, 256)
+    val pass = "wallet-pass".toCharArray
+    val expectedPass = pass.clone()
+    val salt = Array.fill[Byte](32)(2)
+    val expectedSalt = salt.clone()
+    val iv = Array.fill[Byte](12)(3)
+    val data = Array.fill[Byte](32)(1)
+
+    val (ciphertext, tag) = crypto.AES.encrypt(data, pass, salt, iv)(settings)
+    pass shouldEqual expectedPass
+    salt shouldEqual expectedSalt
+    crypto.AES.decrypt(ciphertext, pass, salt, iv, tag)(settings).get shouldEqual data
+    pass shouldEqual expectedPass
+    salt shouldEqual expectedSalt
+
+    val invalidSettings = settings.copy(prf = "UnknownPRF")
+    intercept[java.security.NoSuchAlgorithmException] {
+      crypto.AES.encrypt(data, pass, salt, iv)(invalidSettings)
+    }
+    pass shouldEqual expectedPass
+    salt shouldEqual expectedSalt
+  }
 }

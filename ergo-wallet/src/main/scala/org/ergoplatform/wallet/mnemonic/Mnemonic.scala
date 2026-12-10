@@ -69,18 +69,19 @@ object Mnemonic {
     */
   def toSeed(mnemonic: SecretString, passOpt: Option[SecretString] = None): Array[Byte] = {
     val normalizedMnemonic = normalize(ArrayCharSequence(mnemonic.getData()), NFKD).toCharArray
-    val normalizedPass = normalize(ArrayCharSequence("mnemonic".toCharArray ++ passOpt.fold("".toCharArray())(_.getData())), NFKD)
-
-    passOpt.fold(())(_.erase())
-    
-    val spec = new PBEKeySpec(
-      normalizedMnemonic,
-      normalizedPass.getBytes(CryptoFacade.Encoding),
-      Pbkdf2Iterations,
-      Pbkdf2KeyLength
-    )
-    val skf = SecretKeyFactory.getInstance(Pbkdf2Algorithm)
-    skf.generateSecret(spec).getEncoded
+    val saltChars = "mnemonic".toCharArray ++ passOpt.fold(Array.emptyCharArray)(_.getData())
+    try {
+      val salt = normalize(ArrayCharSequence(saltChars), NFKD).getBytes(CryptoFacade.Encoding)
+      try {
+        val spec = new PBEKeySpec(normalizedMnemonic, salt, Pbkdf2Iterations, Pbkdf2KeyLength)
+        try SecretKeyFactory.getInstance(Pbkdf2Algorithm).generateSecret(spec).getEncoded
+        finally spec.clearPassword()
+      } finally java.util.Arrays.fill(salt, 0.toByte)
+    } finally {
+      java.util.Arrays.fill(normalizedMnemonic, 0.toChar)
+      java.util.Arrays.fill(saltChars, 0.toChar)
+      passOpt.foreach(_.erase())
+    }
   }
 
 }

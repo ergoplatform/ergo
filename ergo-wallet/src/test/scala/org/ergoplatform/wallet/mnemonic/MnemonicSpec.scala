@@ -17,6 +17,20 @@ class MnemonicSpec
     with ScalaCheckPropertyChecks {
   import org.ergoplatform.wallet.utils.WalletGenerators._
 
+  it should "erase passphrase SecretString in finally while preserving mnemonic and derived seed" in {
+    val phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+    val mnemonic = SecretString.create(phrase)
+    val pass = SecretString.create("TREZOR")
+    val seed = Mnemonic.toSeed(mnemonic, Some(pass))
+    Base16.encode(seed) shouldEqual
+      "c55257c360c07c72029aebc1b53c05ed0362ada38ead3e3e9efa3708e53495531f09a6987599d18264c1e1c92f2cf141630c7a3c4ab7c81b2f001698e7463b04"
+    intercept[RuntimeException](pass.getData()).getMessage shouldBe "SecretString already erased"
+    pass._data.forall(_ == ' ') shouldBe true
+    mnemonic.getData() shouldEqual phrase.toCharArray
+    Mnemonic.toSeed(mnemonic, None).length shouldBe 64
+    mnemonic.getData() shouldEqual phrase.toCharArray
+  }
+
   it should "pass https://github.com/trezor/python-mnemonic/blob/master/vectors.json" in {
     val lang = "english"
     val passphrase = "TREZOR"

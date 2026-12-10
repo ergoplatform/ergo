@@ -23,6 +23,9 @@ case class VotingData(epochVotes: Array[(Byte, Int)]) {
 
 object VotingData {
   val empty = VotingData(Array.empty)
+
+  def fromEpochHeader(votes: Array[Byte]): VotingData =
+    VotingData(votes.filter(_ != org.ergoplatform.settings.Parameters.NoParameter).map(_ -> 1))
 }
 
 object VotingDataSerializer extends ErgoSerializer[VotingData] {

@@ -1,5 +1,7 @@
 package org.ergoplatform.nodeView.history.extra
 
+import java.nio.charset.StandardCharsets.UTF_8
+
 import org.ergoplatform.ErgoBox.{R4, R5, R6}
 import org.ergoplatform.nodeView.history.extra.ExtraIndexer.{ExtraIndexTypeId, fastIdToBytes}
 import org.ergoplatform.nodeView.history.extra.IndexedTokenSerializer.{ByteColl, uniqueId}
@@ -131,12 +133,12 @@ object IndexedTokenSerializer extends ErgoSerializer[IndexedToken] {
     w.putOption[ModifierId](iT.boxId)((ww,boxId) => ww.putBytes(fastIdToBytes(boxId)))
     w.putOption[Long](iT.amount)((ww, amount) => ww.putULong(amount))
     w.putOption[String](iT.name) { case (ww, name) =>
-      val bytes = name.getBytes
+      val bytes = name.getBytes(UTF_8)
       ww.putUShort(bytes.length)
       ww.putBytes(bytes)
     }
     w.putOption[String](iT.description) { case (ww, description) =>
-      val bytes = description.getBytes
+      val bytes = description.getBytes(UTF_8)
       ww.putUShort(bytes.length)
       ww.putBytes(bytes)
     }
@@ -150,11 +152,11 @@ object IndexedTokenSerializer extends ErgoSerializer[IndexedToken] {
     val amount: Option[Long] = r.getOption[Long](r.getULong())
     val name: Option[String] = r.getOption[String] {
       val len = r.getUShort()
-      new String(r.getBytes(len))
+      new String(r.getBytes(len), UTF_8)
     }
     val description: Option[String] = r.getOption[String] {
       val len = r.getUShort()
-      new String(r.getBytes(len))
+      new String(r.getBytes(len), UTF_8)
     }
     val decimals: Option[Int] = r.getOption[Int](r.getInt())
     val iT = IndexedToken(tokenId, boxId, amount, name, description, decimals)

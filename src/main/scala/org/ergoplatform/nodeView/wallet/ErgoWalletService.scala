@@ -578,7 +578,12 @@ class ErgoWalletServiceImpl(override val ergoSettings: ErgoSettings) extends Erg
     state.secretStorageOpt match {
       case Some(secretStorage) if !secretStorage.isLocked =>
         val rootSecret = secretStorage.secret.get // unlocked means Some(secret)
-        DerivationPath.fromEncoded(encodedPath) match {
+        val parsed = Try {
+          val parts = encodedPath.split("/", -1)
+          require(encodedPath == "m/" || encodedPath == "M/" || parts.drop(1).forall(_.matches("[0-9]+'?")), "Invalid BIP32 path component")
+          DerivationPath.fromEncoded(encodedPath).get
+        }
+        parsed match {
           case Success(path) if !path.publicBranch =>
             val secret = rootSecret.derive(path)
             addSecretToStorage(state, secret) match {

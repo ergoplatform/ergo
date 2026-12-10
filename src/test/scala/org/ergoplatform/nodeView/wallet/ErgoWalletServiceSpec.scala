@@ -664,4 +664,44 @@ class ErgoWalletServiceSpec
     }
   }
 
+  property("deriveKeyFromPath rejects signed BIP32 path components and accepts canonical paths") {
+    withInitializationFixture { fixture =>
+      val wpass = SecretString.create("y")
+      val prover = ErgoProvingInterpreter(defaultRootSecret, parameters)
+      val walletState = fixture.state.copy(
+        walletVars = WalletVars(Some(prover), Seq.empty, None)(fixture.settings), maxInputsToUse = 1000)
+      val walletService = fixture.service
+      val ws = fixture.retain(walletService.initWallet(
+        walletState,
+        fixture.settings,
+        walletPass = wpass,
+        None
+      ).get._2)
+      ws.secretStorageOpt.get.unlock(wpass)
+
+      // Confirm upstream DerivationPath.fromEncoded parses signed components that deriveKeyFromPath must reject.
+      DerivationPath.fromEncoded("m/-1") shouldBe a[Success[_]]
+      DerivationPath.fromEncoded("m/+1") shouldBe a[Success[_]]
+
+      val initialKeys = ws.walletVars.trackedPubKeys.size
+      Seq("m/-1", "m/44'/-1", "m/-1'", "m/+1", "m/44'/+0").foreach { badPath =>
+        val err = walletService.deriveKeyFromPath(ws, badPath, fixture.settings.addressEncoder).failed.get
+        err shouldBe a[IllegalArgumentException]
+        err.getMessage should include("Invalid BIP32 path component")
+      }
+      ws.walletVars.trackedPubKeys.size shouldBe initialKeys
+
+      val (derivedAddr, updatedState) =
+        walletService.deriveKeyFromPath(ws, "m/44'/429'/0'/0/0", fixture.settings.addressEncoder).get
+      fixture.retain(updatedState)
+      val expected = P2PKAddress(
+        ws.secretStorageOpt.get.secret.get.derive(DerivationPath.fromEncoded("m/44'/429'/0'/0/0").get).publicKey.key
+      )(fixture.settings.addressEncoder)
+      derivedAddr shouldBe expected
+
+      val publicErr = walletService.deriveKeyFromPath(updatedState, "M/0", fixture.settings.addressEncoder).failed.get
+      publicErr.getMessage should include("A private path is expected")
+    }
+  }
+
 }

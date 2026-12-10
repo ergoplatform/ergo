@@ -1,6 +1,7 @@
 package org.ergoplatform.wallet.serialization
 
 import java.nio.ByteBuffer
+import org.ergoplatform.sdk.wallet.secrets.{ExtendedSecretKey, ExtendedSecretKeySerializer}
 import scorex.util.ByteArrayBuilder
 import scorex.util.serialization._
 import sigma.serialization.{ConstantStore, SigmaByteReader, SigmaByteWriter, SigmaSerializer}
@@ -29,6 +30,12 @@ object ErgoWalletSerializer {
   /** Creates a new serializer which delegates to the given [[SigmaSerializer]]. */
   def fromSigmaSerializer[T](ss: SigmaSerializer[T, T]): ErgoWalletSerializer[T] = new ErgoWalletSerializer[T] {
     override def serialize(obj: T, w: Writer): Unit = {
+      obj match {
+        case key: ExtendedSecretKey if ss eq ExtendedSecretKeySerializer =>
+          require(!key.usePre1627KeyDerivation && key.keyBytes.length == 32 && key.chainCode.length == 32,
+            "Unversioned extended key export requires modern derivation and full-width key material")
+        case _ =>
+      }
       val sw = new SigmaByteWriter(w, None, None, None)
       ss.serialize(obj, sw)
     }

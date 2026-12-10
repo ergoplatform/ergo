@@ -15,10 +15,11 @@ import scorex.util.ModifierId
   */
 class NipopowVerifier(genesisIdOpt: Option[ModifierId]) {
 
+  private val roundLock = new AnyRef
   private var bestProofOpt: Option[NipopowProof] = None
   private var proofsProcessed = 0
 
-  def bestChain: Seq[Header] = bestProofOpt.synchronized {
+  def bestChain: Seq[Header] = roundLock.synchronized {
     bestProofOpt.map(_.headersChain).getOrElse(Seq())
   }
 
@@ -27,7 +28,7 @@ class NipopowVerifier(genesisIdOpt: Option[ModifierId]) {
     * the best proof.
     * @return - status of newProof validation, see `NipopowProofVerificationResult` ScalaDoc
     */
-  def process(newProof: NipopowProof): NipopowProofVerificationResult = bestProofOpt.synchronized {
+  def process(newProof: NipopowProof): NipopowProofVerificationResult = roundLock.synchronized {
     if (genesisIdOpt.isEmpty || genesisIdOpt.contains(newProof.headersChain.head.id)) {
       bestProofOpt match {
         case Some(bestProof) =>
@@ -60,8 +61,9 @@ class NipopowVerifier(genesisIdOpt: Option[ModifierId]) {
   /**
     * Clear proof stored
    */
-  def reset(): Unit = bestProofOpt.synchronized {
+  def reset(): Unit = roundLock.synchronized {
     bestProofOpt = None
+    proofsProcessed = 0
   }
 
 }

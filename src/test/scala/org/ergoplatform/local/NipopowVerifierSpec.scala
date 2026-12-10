@@ -17,6 +17,33 @@ class NipopowVerifierSpec extends AnyPropSpec with Matchers {
   private val poPowParams = PoPowParams(30, 30, continuous = false).get
   val toPoPoWChain = (c: Seq[ErgoFullBlock]) => c.map(b => PoPowHeader.fromBlock(b).get)
 
+  property("accepted proofs are counted within one verifier round") {
+    val chain = genChain(24)
+    val proof = nipopowAlgos.prove(toPoPoWChain(chain))(PoPowParams(2, 4, continuous = false).get).get
+    val verifier = new NipopowVerifier(Some(chain.head.id))
+    verifier.process(proof) shouldBe BetterChain(1)
+    verifier.process(proof) shouldBe NoBetterChain(2)
+    verifier.reset()
+    verifier.bestChain shouldBe empty
+    val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+    try {
+      val start = new CountDownLatch(1)
+      val results = (1 to 8).map { _ =>
+        pool.submit(new java.util.concurrent.Callable[Int] {
+          override def call(): Int = {
+            start.await()
+            verifier.process(proof) match {
+              case r: CorrectNipopowProofVerificationResult => r.totalProofsProcessed
+              case r => throw new IllegalStateException(s"Accepted proof returned $r")
+            }
+          }
+        })
+      }
+      start.countDown()
+      results.map(_.get(30, TimeUnit.SECONDS)).sorted shouldBe (1 to 8)
+    } finally pool.shutdownNow()
+  }
+
   property("processes new proofs") {
     val sizes = Seq(1000)
     sizes.foreach { size =>

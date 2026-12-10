@@ -171,7 +171,10 @@ object ErgoSettingsReader extends ScorexLogging
                                  desiredNetworkTypeOpt: Option[NetworkType]): ErgoSettings = {
     val nodeSettings = settings.nodeSettings
     val unsupportedVotingTargetIds = settings.votingTargets.targets.keySet -- VotingTargets.VoteableParameterIds
-    if (nodeSettings.keepVersions < 0) {
+    if (!org.ergoplatform.mining.difficulty.DifficultyAdjustment.validEpochSetting(
+      settings.networkType.isMainNet, settings.chainSettings.eip37EpochLength, settings.chainSettings.useLastEpochs)) {
+      failWithError("Invalid EIP-37 sampling configuration (mainnet requires an epoch of 128)")
+    } else if (nodeSettings.keepVersions < 0) {
       failWithError("nodeSettings.keepVersions should not be negative")
     } else if (nodeSettings.stateType == Digest && nodeSettings.utxoSettings.utxoBootstrap) {
       failWithError("UTXO snapshot bootstrap requires node.stateType = utxo; " +

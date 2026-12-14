@@ -663,7 +663,7 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
         history().append(pmod) match {
           case Success((historyBeforeStUpdate, progressInfo)) =>
             log.debug(s"Going to apply modifications to the state: $progressInfo , to apply: ")
-            if (pmod.modifierTypeId == BlockTransactions.modifierTypeId && progressInfo.toApply.nonEmpty) {
+            if (pmod.modifierTypeId == BlockTransactions.modifierTypeId && !local) {
               deferredBlockTransactions += pmod.id
             } else {
               context.system.eventStream.publish(SyntacticallySuccessfulModifier(pmod.modifierTypeId, pmod.id))

@@ -8,7 +8,7 @@ import org.ergoplatform.mining.AutolykosPowScheme
 import org.ergoplatform.modifiers.BlockSection
 import org.ergoplatform.modifiers.history.BlockTransactions
 import org.ergoplatform.modifiers.history.extension.Extension
-import org.ergoplatform.modifiers.history.header.Header
+import org.ergoplatform.modifiers.history.header.{Header, PreGenesisHeader}
 import org.ergoplatform.nodeView.ErgoNodeViewHolder
 import org.ergoplatform.nodeView.ErgoNodeViewHolder.ReceivableMessages.{ChainIsStuck, ChainProgress}
 import org.ergoplatform.nodeView.history.extra.ExtraIndex
@@ -19,6 +19,8 @@ import org.ergoplatform.nodeView.state.StateType
 import org.ergoplatform.settings.{Algos, ErgoSettings}
 import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.ergoplatform.utils.ErgoNodeTestConstants.initSettings
+import org.ergoplatform.utils.HistoryTestHelpers._
+import org.ergoplatform.utils.generators.ChainGenerator._
 import org.ergoplatform.utils.generators.ErgoCoreGenerators.{defaultHeaderGen, randomADProofsGen}
 import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators.invalidErgoTransactionGen
 import org.slf4j.LoggerFactory
@@ -471,5 +473,26 @@ class HistoryRepairSpec extends ErgoCorePropertyTest {
     rebuilt.closeCount shouldBe 1
     rebuilt.closed shouldBe true
     events.filter(_.getFormattedMessage.startsWith("Extra-index preflight read failed;")) should have size 1
+  }
+
+  property("recover a first full block when the last applied full block is not retained") {
+    val history = generateHistory(verifyTransactions = true, StateType.Utxo, PoPoWBootstrap = false, blocksToKeep = 3)
+    try {
+      val blocks = genChain(3, history, Header.InitialVersion)
+      val floorBlock = blocks.last
+      history.isHeadersChainSyncedVar = true
+      history.writeMinimalFullBlockHeight(floorBlock.height)
+      blocks.foreach(block => history.append(block.header).isSuccess shouldBe true)
+      floorBlock.blockSections.foreach(section => history.append(section).isSuccess shouldBe true)
+      history.bestFullBlockIdOpt shouldBe Some(floorBlock.id)
+
+      history.recoverBlockTransactions(floorBlock, PreGenesisHeader.id, Seq(floorBlock)).isSuccess shouldBe true
+      history.bestFullBlockIdOpt shouldBe None
+
+      val progressInfo = history.append(floorBlock.blockTransactions).get._2
+      progressInfo.toApply.map(_.id) should contain(floorBlock.id)
+    } finally {
+      history.closeStorage()
+    }
   }
 }

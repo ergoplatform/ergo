@@ -96,6 +96,42 @@ class BlockTransactionsRecoverySpec extends ErgoCorePropertyTest with NodeViewTe
     }
   }
 
+  property("defer transaction-section success until full-block validation when transactions arrive first") {
+    withFixture(StateType.Utxo) { fixture =>
+      import fixture._
+
+      val (utxoState, boxHolder) = createUtxoState(settings)
+      val genesis = validFullBlock(None, utxoState, boxHolder)
+      applyBlock(genesis) shouldBe 'success
+      val stateAfterGenesis = WrappedUtxoState(utxoState, boxHolder, settings).applyModifier(genesis)(_ => ()).get
+      val (funding, stateAfterFunding) = fundingBlock(genesis, stateAfterGenesis)
+      applyBlock(funding) shouldBe 'success
+      val (original, altered) = alternativeProofBlock(funding, stateAfterFunding)
+
+      subscribeEvents(classOf[SyntacticallySuccessfulModifier])
+      subscribeEvents(classOf[RecoverableFailedModification])
+      subscribeEvents(classOf[DownloadRequest])
+      nodeViewHolderRef ! ModifiersFromRemote(Seq(altered.header))
+      ctx.testProbe.receiveWhile(1.second) { case _ => () }
+      deliverTransactions(altered.blockTransactions)
+      unsubscribeEvents(classOf[DownloadRequest])
+      ctx.testProbe.expectNoMessage(300.millis)
+
+      subscribeEvents(classOf[DownloadRequest])
+      deliverOtherSections(altered)
+      expectRecovery(altered)
+
+      deliverTransactions(original.blockTransactions)
+      ctx.testProbe.fishForMessage(ctxTimeout) {
+        case event: SyntacticallySuccessfulModifier
+          if event.typeId == BlockTransactions.modifierTypeId &&
+            event.modifierId == original.header.transactionsId => true
+        case _ => false
+      }
+      getHistory.bestFullBlockIdOpt shouldBe Some(original.id)
+    }
+  }
+
   property("stop retrying after three remote transaction-section failures") {
     withFixture(StateType.Utxo) { fixture =>
       import fixture._

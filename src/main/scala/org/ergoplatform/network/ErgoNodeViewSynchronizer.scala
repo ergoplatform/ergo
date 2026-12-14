@@ -698,11 +698,15 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     case DownloadRequest(modifiersToFetch: Map[NetworkObjectTypeId.Value, Seq[ModifierId]]) =>
       log.debug(s"Downloading via DownloadRequest: $modifiersToFetch")
       if (modifiersToFetch.nonEmpty) {
+        val peersForDownload = modifiersToFetch.get(BlockTransactions.modifierTypeId) match {
+          case Some(_) => getPeersForDownloadingBlocks.map(peers => Random.shuffle(peers.toSeq))
+          case None => getPeersForDownloadingBlocks
+        }
         requestDownload(
           maxModifiers = deliveryTracker.modifiersToDownload,
           minModifiersPerBucket,
           maxModifiersPerBucket
-        )(getPeersForDownloadingBlocks) { _ =>
+        )(peersForDownload) { _ =>
           // leave block section ids only not touched before
           modifiersToFetch.flatMap { case (tid, mids) =>
             val updMids = mids.filter { mid =>

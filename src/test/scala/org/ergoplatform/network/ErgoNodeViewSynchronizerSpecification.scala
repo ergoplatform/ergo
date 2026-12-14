@@ -557,6 +557,42 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
     }
   }
 
+  property("NodeViewSynchronizer: recovery download uses an eligible peer") {
+    withFixture2 { ctx =>
+      import ctx._
+
+      val fullPeerInfo = peerInfo.copy(peerSpec = peerInfo.peerSpec.copy(
+        features = Seq(ModePeerFeature(StateType.Utxo, verifyingTransactions = true, None, ModePeerFeature.AllBlocksKept))
+      ))
+      val firstPeer = peer.copy(peerInfo = Some(fullPeerInfo))
+      val secondHandler = TestProbe("SecondPeerHandler")
+      val secondPeer = firstPeer.copy(
+        connectionId = firstPeer.connectionId.copy(remoteAddress = new InetSocketAddress("192.0.2.2", 9030)),
+        handlerRef = secondHandler.ref
+      )
+      syncTracker.updateStatus(firstPeer, org.ergoplatform.consensus.Older, Some(1))
+      syncTracker.updateStatus(secondPeer, org.ergoplatform.consensus.Older, Some(1))
+
+      val transactionsId = modifierIdGen.sample.get
+      deliveryTracker.setRequested(BlockTransactions.modifierTypeId, transactionsId, firstPeer)(_ => Cancellable.alreadyCancelled)
+      deliveryTracker.setReceived(transactionsId, BlockTransactions.modifierTypeId, firstPeer)
+      synchronizerMockRef ! RecoverableFailedModification(
+        BlockTransactions.modifierTypeId,
+        transactionsId,
+        new Exception("invalid candidate")
+      )
+      ncProbe.fishForMessage(3.seconds) {
+        case PenalizePeer(address, PenaltyType.InvalidBlockPenalty)
+          if address == firstPeer.connectionId.remoteAddress => true
+        case _ => false
+      }
+
+      synchronizerMockRef ! ErgoNodeViewHolder.DownloadRequest(Map(BlockTransactions.modifierTypeId -> Seq(transactionsId)))
+      val request = ncProbe.expectMsgType[SendToNetwork]
+      Seq(SendToPeer(firstPeer), SendToPeer(secondPeer)) should contain(request.sendingStrategy)
+    }
+  }
+
   // replaces the fixture's synchronizer by one whose view holder is a probe, to read the transactions it forwards
   private def txSynchronizer(ctx: Synchronizer2Fixture, pool: ErgoMemPool): (ActorRef, TestProbe) = {
     import ctx._

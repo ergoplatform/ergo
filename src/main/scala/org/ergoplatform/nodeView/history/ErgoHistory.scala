@@ -125,7 +125,8 @@ trait ErgoHistory
     val transactionsId = failedBlock.header.transactionsId
     val bestChainRows = unappliedBlocks.map(b =>
       FullBlockProcessor.chainStatusKey(b.id) -> FullBlockProcessor.NonBestChainMarker).toArray
-    val bestFullRow = BestFullBlockKey -> idToBytes(lastAppliedId)
+    val bestFullRowOpt = typedModifierById[Header](lastAppliedId).flatMap(getFullBlock)
+      .map(_ => BestFullBlockKey -> idToBytes(lastAppliedId))
     val recovery = ProgressInfo[BlockSection](
       None,
       Seq.empty,
@@ -134,7 +135,12 @@ trait ErgoHistory
     )
 
     historyStorage.remove(Array(validityKey(transactionsId)), Array(transactionsId)).flatMap { _ =>
-      historyStorage.insert(bestChainRows :+ bestFullRow, BlockSection.emptyArray)
+      bestFullRowOpt match {
+        case Some(bestFullRow) =>
+          historyStorage.insert(bestChainRows :+ bestFullRow, BlockSection.emptyArray)
+        case None =>
+          historyStorage.insert(bestChainRows, BlockSection.emptyArray, Array(BestFullBlockKey))
+      }
     }.map(_ => this -> recovery)
   }
 

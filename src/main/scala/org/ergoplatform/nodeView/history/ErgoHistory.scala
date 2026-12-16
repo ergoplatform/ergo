@@ -340,19 +340,25 @@ trait ErgoHistory
     var done = false
     while (h >= GenesisHeight && !done) {
       val ids = headerIdsAtHeight(h)
-      val validHeaders = ids.iterator
-        .filter(id => !invalidatedIds.contains(id) && isSemanticallyValid(id) != ModifierSemanticValidity.Invalid)
-        .flatMap(id => typedModifierById[Header](id))
-        .toVector
-
-      validHeaders.foreach { header =>
-        val score = scoreOf(header.id).getOrElse(BigInt(0))
-        if (bestOpt.forall { case (_, bestScore) => score > bestScore }) {
-          bestOpt = Some(header -> score)
+      val needValidCount = h <= minScanHeight && ids.size > 1
+      var validCount = 0
+      ids.foreach { id =>
+        if (!invalidatedIds.contains(id)) {
+          val score = scoreOf(id).getOrElse(BigInt(0))
+          val beatsBest = bestOpt.forall { case (_, bestScore) => score > bestScore }
+          if (beatsBest || needValidCount) {
+            // typedModifierById already filters out ModifierSemanticValidity.Invalid headers.
+            typedModifierById[Header](id).foreach { header =>
+              validCount += 1
+              if (beatsBest) {
+                bestOpt = Some(header -> score)
+              }
+            }
+          }
         }
       }
 
-      if (bestOpt.nonEmpty && h <= minScanHeight && (ids.isEmpty || validHeaders.size <= 1)) {
+      if (bestOpt.nonEmpty && h <= minScanHeight && (!needValidCount || validCount <= 1)) {
         done = true
       } else {
         h -= 1

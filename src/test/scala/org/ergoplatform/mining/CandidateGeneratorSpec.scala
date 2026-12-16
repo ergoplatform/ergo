@@ -9,7 +9,7 @@ import com.google.common.primitives.Longs
 import org.ergoplatform.mining.CandidateGenerator.{Candidate, GenerateCandidate}
 import org.ergoplatform.modifiers.ErgoFullBlock
 import org.ergoplatform.modifiers.history.BlockTransactions
-import org.ergoplatform.modifiers.history.extension.{Extension, ExtensionCandidate}
+import org.ergoplatform.modifiers.history.extension.Extension
 import org.ergoplatform.modifiers.history.header.{Header, HeaderSerializer}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction, UnsignedErgoTransaction}
 import org.ergoplatform.network.ErgoNodeViewSynchronizerMessages.{ChangedMempool, FullBlockApplied, LocalBlockApplied, RemoteBlockApplied, SemanticallyFailedModification}
@@ -1930,18 +1930,15 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
     system.terminate()
   }
 
-  private val extensionKey: Array[Byte] = Array(0x10, 0x00)
+  private val extensionKey: Array[Byte] = Array(0x04, 0x00)
   private val field33 = extensionKey -> Array.fill(33)(0x33: Byte)
   private val field64 = extensionKey -> Array.fill(64)(0x64: Byte)
-  // fields the node must ignore: key of 1 and 3 bytes, value of 65 bytes, keys in the node's own key spaces
+  // fields the node must ignore: key of 1 and 3 bytes, value of 65 bytes, keys not starting with 0x04
   private val leftOutFields = Seq(
-    Array[Byte](0x10) -> Array.fill(33)(1: Byte),
-    Array[Byte](0x10, 0x00, 0x00) -> Array.fill(33)(1: Byte),
-    extensionKey -> Array.fill(65)(1: Byte),
-    Array[Byte](Extension.SystemParametersPrefix, 0x10) -> Array.fill(33)(1: Byte),
-    Array[Byte](Extension.InterlinksVectorPrefix, 0x10) -> Array.fill(33)(1: Byte),
-    Array[Byte](Extension.ValidationRulesPrefix, 0x10) -> Array.fill(33)(1: Byte)
-  )
+    Array[Byte](0x04) -> Array.fill(33)(1: Byte),
+    Array[Byte](0x04, 0x00, 0x00) -> Array.fill(33)(1: Byte),
+    extensionKey -> Array.fill(65)(1: Byte)
+  ) ++ Seq[Byte](0x00, 0x01, 0x02, 0x03, 0x05, 0x10).map(prefix => Array[Byte](prefix, 0x00) -> Array.fill(33)(1: Byte))
 
   private def startGenerator(settings: ErgoSettings)
                             (implicit system: ActorSystem): (ActorRef, TestProbe, TestProbe, ActorRef) = {
@@ -1956,8 +1953,9 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
   private def requestCandidate(generator: ActorRef,
                                probe: TestProbe,
                                field: Option[(Array[Byte], Array[Byte])],
-                               forced: Boolean = true): Candidate = {
-    generator.tell(GenerateCandidate(Seq.empty, reply = true, forced = forced, extensionField = field), probe.ref)
+                               forced: Boolean = true,
+                               optPk: Option[ProveDlog] = None): Candidate = {
+    generator.tell(GenerateCandidate(Seq.empty, reply = true, forced = forced, optPk, field), probe.ref)
     probe.expectMsgPF(candidateGenDelay) { case StatusReply.Success(c: Candidate) => c }
   }
 
@@ -1976,9 +1974,10 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
                            generator: ActorRef,
                            replyProbe: TestProbe,
                            blockProbe: TestProbe,
-                           settings: ErgoSettings): ErgoFullBlock = {
+                           settings: ErgoSettings,
+                           secret: DLogProverInput = defaultMinerSecret): ErgoFullBlock = {
     val block = settings.chainSettings.powScheme
-      .proveCandidate(candidate.candidateBlock, defaultMinerSecret.w, 0, 1000)
+      .proveCandidate(candidate.candidateBlock, secret.w, 0, 1000)
       .get
     generator.tell(block.header.powSolution, replyProbe.ref)
     replyProbe.expectMsg(blockValidationDelay, StatusReply.Success(()))
@@ -1994,6 +1993,7 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
 
   private def checkNoField(candidate: Candidate, withoutField: Candidate): Unit = {
     fieldsOf(candidate) shouldBe fieldsOf(withoutField)
+    candidate.extensionField shouldBe None
     candidate.externalVersion.proofsForMandatoryTransactions shouldBe None
     candidate.externalVersion.asJson.hcursor.downField("proof").succeeded shouldBe false
   }
@@ -2002,6 +2002,7 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
                                 field: (Array[Byte], Array[Byte]),
                                 withoutField: Candidate): Unit = {
     fieldsOf(candidate) shouldBe (field._1.toSeq, field._2.toSeq) +: fieldsOf(withoutField)
+    candidate.extensionField.map { case (k, v) => (k.toSeq, v.toSeq) } shouldBe Some((field._1.toSeq, field._2.toSeq))
     val proof = candidate.externalVersion.proofsForMandatoryTransactions.get
     proof.txProofs shouldBe empty
     val extensionProof = proof.extensionProof.get
@@ -2116,13 +2117,9 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
 
   it should "match a cached candidate only with the same written extension field" in {
     val pk = defaultMinerSecret.publicImage
-    def candidateWith(field: Option[(Array[Byte], Array[Byte])]): Candidate = {
-      val proofOpt = field.map { f =>
-        val extension = ExtensionCandidate(Seq(f, Array[Byte](Extension.InterlinksVectorPrefix, 0) -> Array[Byte](1)))
-        ProofOfUpcomingTransactions(null, Seq.empty, extension.proofFor(f._1))
-      }
-      Candidate(null, WorkMessage(Array.emptyByteArray, BigInt(0), None, pk, proofOpt), Seq.empty)
-    }
+    def candidateWith(field: Option[(Array[Byte], Array[Byte])]): Candidate =
+      Candidate(null, WorkMessage(Array.emptyByteArray, BigInt(0), None, pk, None), Seq.empty,
+        CandidateGenerator.writableExtensionField(field))
     val withField = Some(candidateWith(Some(field33)))
     val withoutField = Some(candidateWith(None))
 
@@ -2136,6 +2133,134 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
       CandidateGenerator.cachedFor(withoutField, Seq.empty, pk, Some(field)) shouldBe true
       CandidateGenerator.cachedFor(withField, Seq.empty, pk, Some(field)) shouldBe false
     }
+  }
+
+
+  private def regenerationSettings(name: String): ErgoSettings = defaultSettings.copy(
+    directory = s"${defaultSettings.directory}-ext-regen-$name-${System.currentTimeMillis()}",
+    nodeSettings = defaultSettings.nodeSettings.copy(blockCandidateGenerationInterval = 1500.millis)
+  )
+
+  // after the node regenerated the candidate by itself, a request with the same key and field must be served
+  // the regenerated candidate from the cache, not a candidate made for the request
+  private def requestAfterRegeneration(generator: ActorRef,
+                                       probe: TestProbe,
+                                       optPk: Option[ProveDlog],
+                                       field: Option[(Array[Byte], Array[Byte])]): Candidate = {
+    probe.expectNoMessage(500.millis)
+    val requestedAt = System.currentTimeMillis()
+    val candidate = requestCandidate(generator, probe, field, forced = false, optPk)
+    candidate.candidateBlock.timestamp should be < requestedAt
+    requestCandidate(generator, probe, field, forced = false, optPk) should be theSameInstanceAs candidate
+    candidate.externalVersion.pk shouldBe optPk.getOrElse(defaultMinerSecret.publicImage)
+    candidate.extensionField.map(Extension.kvToLeaf(_).toSeq) shouldBe field.map(Extension.kvToLeaf(_).toSeq)
+    candidate.externalVersion.proofsForMandatoryTransactions.flatMap(_.extensionProof).map(_.leafData.toSeq) shouldBe
+      field.map(Extension.kvToLeaf(_).toSeq)
+    field.foreach { case (k, v) => fieldsOf(candidate).head shouldBe ((k.toSeq, v.toSeq)) }
+    candidate
+  }
+
+  private def checkMempoolRegeneration(name: String,
+                                       optPk: Option[ProveDlog],
+                                       field: Option[(Array[Byte], Array[Byte])])
+                                      (implicit system: ActorSystem): Unit = {
+    val settings = regenerationSettings(name)
+    val (generator, replyProbe, _, readersHolderRef) = startGenerator(settings)
+    val first = requestCandidate(generator, replyProbe, field, optPk = optPk)
+
+    // once the candidate is older than the regeneration interval, a mempool change makes the node regenerate it
+    replyProbe.expectNoMessage(settings.nodeSettings.blockCandidateGenerationInterval + 200.millis)
+    generator ! ChangedMempool(await((readersHolderRef ? GetReaders).mapTo[Readers]).m)
+
+    val regenerated = requestAfterRegeneration(generator, replyProbe, optPk, field)
+    regenerated.candidateBlock.timestamp should be > first.candidateBlock.timestamp
+  }
+
+  it should "keep the requested extension field when regenerating on a mempool change" in new TestKit(ActorSystem()) {
+    checkMempoolRegeneration("mempool-field", None, Some(field33))
+    system.terminate()
+  }
+
+  it should "keep the requested key when regenerating on a mempool change" in new TestKit(ActorSystem()) {
+    val miner = DLogProverInput(BigIntegers.fromUnsignedByteArray("regeneration-key".getBytes()))
+    checkMempoolRegeneration("mempool-key", Some(miner.publicImage), None)
+    system.terminate()
+  }
+
+  it should "regenerate as before on a mempool change without an external request" in new TestKit(ActorSystem()) {
+    checkMempoolRegeneration("mempool-node", None, None)
+    system.terminate()
+  }
+
+  it should "keep the requested key and extension field when regenerating on a new block" in new TestKit(
+    ActorSystem()
+  ) {
+    val settings = regenerationSettings("block")
+    val (generator, replyProbe, blockProbe, _) = startGenerator(settings)
+    val miner = DLogProverInput(BigIntegers.fromUnsignedByteArray("regeneration-key".getBytes()))
+    val optPk = Some(miner.publicImage)
+
+    val first = requestCandidate(generator, replyProbe, Some(field33), optPk = optPk)
+    val block = mineAndApply(first, generator, replyProbe, blockProbe, settings, miner)
+
+    val regenerated = requestAfterRegeneration(generator, replyProbe, optPk, Some(field33))
+    regenerated.candidateBlock.parentOpt.map(_.id) shouldBe Some(block.id)
+    system.terminate()
+  }
+
+  it should "keep the requested mandatory transaction, key and extension field when regenerating on a mempool change" in
+    new TestKit(ActorSystem()) {
+    val settings = regenerationSettings("mempool-txs")
+    val (generator, replyProbe, blockProbe, readersHolderRef) = startGenerator(settings)
+    val miner = DLogProverInput(BigIntegers.fromUnsignedByteArray("regeneration-key".getBytes()))
+    val optPk = Some(miner.publicImage)
+
+    val genesis = mineAndApply(requestCandidate(generator, replyProbe, None), generator, replyProbe, blockProbe, settings)
+    requestCandidateOn(genesis.header, generator, replyProbe, None)
+
+    // one mandatory transaction spending the genesis reward
+    val readers: Readers = await((readersHolderRef ? GetReaders).mapTo[Readers])
+    val rewardBox: ErgoBox = genesis.transactions.last.outputs.last
+    val prop: ProveDlog = DLogProverInput(BigIntegers.fromUnsignedByteArray("test".getBytes())).publicImage
+    val outputs = IndexedSeq(
+      new ErgoBoxCandidate(rewardBox.value, ErgoTree.fromSigmaBoolean(prop), readers.s.stateContext.currentHeight)
+    )
+    val unsignedTx = new UnsignedErgoTransaction(IndexedSeq(Input(rewardBox.id, emptyProverResult)), IndexedSeq(), outputs)
+    val tx = ErgoTransaction(
+      defaultProver.sign(unsignedTx, IndexedSeq(rewardBox), IndexedSeq(), readers.s.stateContext).get
+    )
+
+    def poll(forced: Boolean): Candidate = {
+      generator.tell(GenerateCandidate(Seq(tx), reply = true, forced = forced, optPk, Some(field33)), replyProbe.ref)
+      replyProbe.expectMsgPF(candidateGenDelay) { case StatusReply.Success(c: Candidate) => c }
+    }
+
+    val first = poll(forced = true)
+    first.txsToInclude.map(_.id) shouldBe Seq(tx.id)
+
+    // once the candidate is older than the regeneration interval, a mempool change makes the node regenerate it
+    replyProbe.expectNoMessage(settings.nodeSettings.blockCandidateGenerationInterval + 200.millis)
+    generator ! ChangedMempool(await((readersHolderRef ? GetReaders).mapTo[Readers]).m)
+    replyProbe.expectNoMessage(500.millis)
+
+    // the next poll with the same transaction, key and field is served the regenerated candidate from the cache
+    val requestedAt = System.currentTimeMillis()
+    val regenerated = poll(forced = false)
+    regenerated.candidateBlock.timestamp should be < requestedAt
+    regenerated.candidateBlock.timestamp should be > first.candidateBlock.timestamp
+    poll(forced = false) should be theSameInstanceAs regenerated
+    regenerated.txsToInclude.map(_.id) shouldBe Seq(tx.id)
+    regenerated.externalVersion.pk shouldBe miner.publicImage
+    regenerated.extensionField.map(Extension.kvToLeaf(_).toSeq) shouldBe Some(Extension.kvToLeaf(field33).toSeq)
+    fieldsOf(regenerated).head shouldBe ((field33._1.toSeq, field33._2.toSeq))
+    system.terminate()
+  }
+
+  it should "send the same regeneration message as before without a cached candidate" in {
+    CandidateGenerator.regenerate(None, forced = true) shouldBe
+      GenerateCandidate(Seq.empty, reply = false, forced = true)
+    CandidateGenerator.regenerate(None, forced = false) shouldBe
+      GenerateCandidate(Seq.empty, reply = false, forced = false)
   }
 
 }

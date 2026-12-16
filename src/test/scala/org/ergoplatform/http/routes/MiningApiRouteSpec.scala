@@ -3,6 +3,7 @@ package org.ergoplatform.http.routes
 import akka.actor.ActorRef
 import akka.http.scaladsl.model.StatusCodes
 import akka.http.scaladsl.server.{AuthorizationFailedRejection, Route}
+import akka.http.scaladsl.server.Directives.handleRejections
 import akka.http.scaladsl.testkit.ScalatestRouteTest
 import akka.pattern.StatusReply
 import akka.testkit.{TestActor, TestProbe}
@@ -11,15 +12,18 @@ import io.circe.Json
 import io.circe.syntax._
 import org.ergoplatform.http.api.MiningApiRoute
 import org.ergoplatform.http.api.requests.MiningRequest
-import org.ergoplatform.mining.AutolykosSolution
+import org.ergoplatform.mining.{AutolykosSolution, ProofOfUpcomingTransactions}
 import org.ergoplatform.mining.CandidateGenerator.{Candidate, GenerateCandidate}
+import org.ergoplatform.modifiers.history.extension.ExtensionCandidate
 import org.ergoplatform.settings.ErgoSettings
 import org.ergoplatform.utils.Stubs
-import org.ergoplatform.utils.generators.ErgoCoreGenerators.genECPoint
+import org.ergoplatform.utils.generators.ErgoCoreGenerators.{defaultHeaderGen, genECPoint}
 import org.ergoplatform.{ErgoTreePredef, Pay2SAddress}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import scorex.core.api.http.ApiRejectionHandler
 
+import scala.concurrent.duration._
 import scala.util.Try
 
 class MiningApiRouteSpec
@@ -122,44 +126,94 @@ class MiningApiRouteSpec
     decodedPk shouldBe Right(validPkHex)
   }
 
-  it should "accept candidateWithTxsAndPk with a valid or malformed extension field" in {
-    val extensions = Seq(
-      Json.obj("key" -> "1000".asJson, "value" -> ("ab" * 33).asJson),
-      Json.obj("key" -> "zz".asJson, "value" -> "00".asJson),
-      Json.fromString("not an object")
-    )
-    extensions.foreach { extension =>
-      val request = Json.obj("txs" -> Json.arr(), "pk" -> validPkHex.asJson, "extension" -> extension)
-      Post(prefix + "/candidateWithTxsAndPk", request) ~> route ~> check {
-        status shouldBe StatusCodes.OK
-      }
-    }
-  }
+  // the node's own rejection handling, as in ErgoHttpService
+  private def handled(r: Route): Route = handleRejections(ApiRejectionHandler.rejectionHandler)(r)
 
-  it should "pass the extension field of candidateWithTxsAndPk to the candidate generator" in {
-    // records every GenerateCandidate and replies like MinerStub
+  private def withExtension(extension: Json): Json =
+    Json.obj("txs" -> Json.arr(), "pk" -> validPkHex.asJson, "extension" -> extension)
+
+  private def field(key: String, value: String): Json = Json.obj("key" -> key.asJson, "value" -> value.asJson)
+
+  // records every GenerateCandidate and replies like MinerStub, with a proof of the requested field if any
+  private def capturingMiner(): TestProbe = {
     val minerProbe = TestProbe()
+    val header = defaultHeaderGen.sample.get
     minerProbe.setAutoPilot(new TestActor.AutoPilot {
       def run(sender: ActorRef, msg: Any): TestActor.AutoPilot = {
-        sender ! StatusReply.success(Candidate(null, externalWorkMessage, Seq.empty))
+        val proofOpt = msg.asInstanceOf[GenerateCandidate].extensionField.map { f =>
+          ProofOfUpcomingTransactions(header, Seq.empty, ExtensionCandidate(Seq(f)).proofFor(f._1))
+        }
+        val workMessage = externalWorkMessage.copy(proofsForMandatoryTransactions = proofOpt)
+        sender ! StatusReply.success(Candidate(null, workMessage, Seq.empty))
         TestActor.KeepRunning
       }
     })
-    val capturingRoute: Route = MiningApiRoute(minerProbe.ref, localSetting).route
+    minerProbe
+  }
 
-    val withField = Json.obj("txs" -> Json.arr(), "pk" -> validPkHex.asJson,
-      "extension" -> Json.obj("key" -> "1000".asJson, "value" -> ("ab" * 33).asJson))
-    Post(prefix + "/candidateWithTxsAndPk", withField) ~> capturingRoute ~> check {
+  it should "answer candidateWithTxsAndPk with 400 for an extension field the node will not write" in {
+    val minerProbe = capturingMiner()
+    val capturingRoute: Route = handled(MiningApiRoute(minerProbe.ref, localSetting).route)
+    val keySize = "Extension field key must be 2 bytes"
+    val keySpace = "Extension field key must start with 0x04"
+    val refused = Seq(
+      field("04", "ab" * 33) -> keySize,
+      field("040000", "ab" * 33) -> keySize,
+      field("", "ab" * 33) -> keySize,
+      field("0400", "ab" * 65) -> "Extension field value must be at most 64 bytes"
+    ) ++ Seq("00", "01", "02", "03", "05", "10").map(prefix => field(prefix + "00", "ab" * 33) -> keySpace)
+
+    refused.foreach { case (extension, reason) =>
+      Post(prefix + "/candidateWithTxsAndPk", withExtension(extension)) ~> capturingRoute ~> check {
+        status shouldBe StatusCodes.BadRequest
+        responseAs[Json].hcursor.downField("detail").as[String] shouldBe Right(reason)
+      }
+    }
+    minerProbe.expectNoMessage(100.millis)
+  }
+
+  it should "answer candidateWithTxsAndPk with 400 for a malformed extension field" in {
+    val minerProbe = capturingMiner()
+    val capturingRoute: Route = handled(MiningApiRoute(minerProbe.ref, localSetting).route)
+    val malformed = Seq(
+      field("zz00", "ab" * 33),
+      field("0400", "0g"),
+      field("0x0400", "ab" * 33),
+      Json.obj("key" -> "0400".asJson),
+      Json.fromString("not an object")
+    )
+
+    malformed.foreach { extension =>
+      Post(prefix + "/candidateWithTxsAndPk", withExtension(extension)) ~> capturingRoute ~> check {
+        status shouldBe StatusCodes.BadRequest
+        responseAs[Json].hcursor.downField("detail").as[String].right.get should startWith(
+          "The request content was malformed")
+      }
+    }
+    minerProbe.expectNoMessage(100.millis)
+  }
+
+  it should "pass the extension field of candidateWithTxsAndPk to the candidate generator" in {
+    val minerProbe = capturingMiner()
+    val capturingRoute: Route = handled(MiningApiRoute(minerProbe.ref, localSetting).route)
+
+    Post(prefix + "/candidateWithTxsAndPk", withExtension(field("0400", "ab" * 64))) ~> capturingRoute ~> check {
       status shouldBe StatusCodes.OK
+      responseAs[Json].hcursor.downField("proof").downField("extensionProof").downField("leaf").as[String] shouldBe
+        Right("02" + "0400" + "ab" * 64)
     }
     val (key, value) = minerProbe.expectMsgType[GenerateCandidate].extensionField.get
-    key shouldBe Array[Byte](0x10, 0x00)
-    value shouldBe Array.fill(33)(0xab.toByte)
+    key shouldBe Array[Byte](0x04, 0x00)
+    value shouldBe Array.fill(64)(0xab.toByte)
 
-    Post(prefix + "/candidateWithTxsAndPk", MiningRequest(Seq.empty, validPkHex).asJson) ~> capturingRoute ~> check {
-      status shouldBe StatusCodes.OK
+    // without the field, or with a null one, the reply is unchanged
+    Seq(MiningRequest(Seq.empty, validPkHex).asJson, withExtension(Json.Null)).foreach { request =>
+      Post(prefix + "/candidateWithTxsAndPk", request) ~> capturingRoute ~> check {
+        status shouldBe StatusCodes.OK
+        responseAs[Json] shouldBe externalWorkMessage.asJson
+      }
+      minerProbe.expectMsgType[GenerateCandidate].extensionField shouldBe None
     }
-    minerProbe.expectMsgType[GenerateCandidate].extensionField shouldBe None
   }
 
 }

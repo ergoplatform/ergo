@@ -160,7 +160,7 @@ class CandidateGenerator(
         // with forced = true, state.cachedCandidate will be ignored in GenerateCandidate processing,
         // but state.previousCachedCandidate will be set to cachedCandidate
         context.become(initialized(state.copy(mpr = mp)))
-        self ! GenerateCandidate(txsToInclude = Seq.empty, reply = false, forced = true)
+        self ! regenerate(state.cachedCandidate, forced = true)
       } else {
         context.become(initialized(state.copy(mpr = mp)))
       }
@@ -182,8 +182,9 @@ class CandidateGenerator(
       val stateWithAppliedTxs =
         state.copy(lastAppliedBlockTxs = Some(header.id -> applied.txIds.toSet), solvedBlock = solvedBlockAfter)
       if (needNewCandidate(state.cachedCandidate, header)) {
+        val regeneration = regenerate(state.cachedCandidate, forced = false)
         context.become(initialized(stateWithAppliedTxs.copy(cachedCandidate = None, cachedPreviousCandidate = None)))
-        self ! GenerateCandidate(txsToInclude = Seq.empty, reply = false, forced = false)
+        self ! regeneration
       } else {
         if (solvedBlockAfter.isEmpty) state.solvedBlock.foreach { released =>
           log.info(
@@ -325,11 +326,13 @@ object CandidateGenerator extends ScorexLogging {
     * @param candidateBlock  - block candidate
     * @param externalVersion - message for external miner
     * @param txsToInclude    - transactions which were prioritized for inclusion in the block candidate
+    * @param extensionField  - field written first into the extension section on request of an external miner
     */
   case class Candidate(
     candidateBlock: CandidateBlock,
     externalVersion: WorkMessage,
-    txsToInclude: Seq[ErgoTransaction]
+    txsToInclude: Seq[ErgoTransaction],
+    extensionField: Option[(Array[Byte], Array[Byte])] = None
   )
 
   /** @param extensionField - optional field to write into the extension section, see [[writableExtensionField]] */
@@ -379,8 +382,8 @@ object CandidateGenerator extends ScorexLogging {
    * callers), each different `minerPk` will evict the previous cached candidate and trigger
    * full candidate generation (mempool packing + state proofs). This endpoint assumes a single
    * active miner public key at a time for optimal performance.
-   * The written extension field must match exactly (compared with the leaf of its proof in the cached
-   * candidate), a request without a field to write matches only a candidate without one.
+   * The written extension field must match byte for byte, a request without a field to write matches only
+   * a candidate without one.
    */
   def cachedFor(
     candidateOpt: Option[Candidate],
@@ -390,7 +393,7 @@ object CandidateGenerator extends ScorexLogging {
   ): Boolean = {
     candidateOpt.isDefined && candidateOpt.exists { c =>
       c.externalVersion.pk == minerPk &&
-        c.externalVersion.proofsForMandatoryTransactions.flatMap(_.extensionProof).map(_.leafData.toSeq) ==
+        c.extensionField.map(Extension.kvToLeaf(_).toSeq) ==
           writableExtensionField(extensionField).map(Extension.kvToLeaf(_).toSeq) &&
         (txs.isEmpty || (txs.size == c.txsToInclude.size && txs.forall(
           c.txsToInclude.contains
@@ -399,16 +402,33 @@ object CandidateGenerator extends ScorexLogging {
   }
 
   /**
-    * @return `field` if it is to be written into the extension section of a candidate: a key of `FieldKeySize`
-    *         bytes not in a key space the node writes itself, and a value up to `FieldValueMaxSize` bytes, else None
+    * @return the field if it is to be written into the extension section of a candidate (a key of `FieldKeySize`
+    *         bytes starting with `SidechainsDataPrefix` and a value up to `FieldValueMaxSize` bytes), else the reason
     */
-  def writableExtensionField(field: Option[(Array[Byte], Array[Byte])]): Option[(Array[Byte], Array[Byte])] =
-    field.filter { case (key, value) =>
-      key.length == Extension.FieldKeySize && value.length <= Extension.FieldValueMaxSize &&
-        // key spaces the node writes itself; any new node-written key space must be added here
-        !Seq(Extension.SystemParametersPrefix, Extension.InterlinksVectorPrefix, Extension.ValidationRulesPrefix)
-          .contains(key.head)
+  def checkExtensionField(key: Array[Byte], value: Array[Byte]): Either[String, (Array[Byte], Array[Byte])] =
+    if (key.length != Extension.FieldKeySize) {
+      Left(s"Extension field key must be ${Extension.FieldKeySize} bytes")
+    } else if (key.head != Extension.SidechainsDataPrefix) {
+      Left(f"Extension field key must start with 0x${Extension.SidechainsDataPrefix}%02x")
+    } else if (value.length > Extension.FieldValueMaxSize) {
+      Left(s"Extension field value must be at most ${Extension.FieldValueMaxSize} bytes")
+    } else {
+      Right(key -> value)
     }
+
+  /** @return `field` if it is to be written into the extension section of a candidate, see [[checkExtensionField]] */
+  def writableExtensionField(field: Option[(Array[Byte], Array[Byte])]): Option[(Array[Byte], Array[Byte])] =
+    field.flatMap { case (key, value) => checkExtensionField(key, value).toOption }
+
+  /**
+    * A regeneration started by the node itself keeps the key, the extension field and the mandatory transactions
+    * of the cached candidate, so a miner polling with them is still served from the cache. Mandatory transactions
+    * already spent are dropped by [[generateCandidate]], as for any request. Without a cached candidate, the node's
+    * own key, no field and no transactions.
+    */
+  def regenerate(cached: Option[Candidate], forced: Boolean): GenerateCandidate =
+    GenerateCandidate(cached.map(_.txsToInclude).getOrElse(Seq.empty), reply = false, forced = forced,
+      cached.map(_.externalVersion.pk), cached.flatMap(_.extensionField))
 
   /** we need new candidate if given block is not parent of our cached block */
   def needNewCandidate(
@@ -866,7 +886,7 @@ object CandidateGenerator extends ScorexLogging {
           s"Got candidate block at height ${ErgoHistoryUtils.heightOf(candidate.parentOpt) + 1}" +
           s" with ${candidate.transactions.size} transactions, msg ${Base16.encode(ext.msg)}"
         )
-        Candidate(candidate, ext, prioritizedTransactions) -> eliminate
+        Candidate(candidate, ext, prioritizedTransactions, callerFieldOpt) -> eliminate
       }
 
       state.proofsForTransactions(txs) match {

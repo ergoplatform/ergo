@@ -25,7 +25,9 @@ import scorex.crypto.hash.Digest32
   */
 case class ProofOfUpcomingTransactions(minHeader: HeaderWithoutPow,
                                        txProofs: Seq[TransactionMembershipProof],
-                                       extensionProof: Option[MerkleProof[Digest32]] = None) {
+                                       extensionProof: Option[MerkleProof[Digest32]]) {
+
+  def this(minHeader: HeaderWithoutPow, txProofs: Seq[TransactionMembershipProof]) = this(minHeader, txProofs, None)
 
   /**
     * Checks that all the proofs of membership are valid
@@ -38,6 +40,9 @@ case class ProofOfUpcomingTransactions(minHeader: HeaderWithoutPow,
 }
 
 object ProofOfUpcomingTransactions {
+
+  def apply(minHeader: HeaderWithoutPow, txProofs: Seq[TransactionMembershipProof]): ProofOfUpcomingTransactions =
+    new ProofOfUpcomingTransactions(minHeader, txProofs, None)
 
   import TransactionMembershipProof.{merkleProofEncoder, txMembershipProofEncoder}
 

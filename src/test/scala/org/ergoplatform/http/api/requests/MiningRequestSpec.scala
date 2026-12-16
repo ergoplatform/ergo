@@ -119,47 +119,59 @@ class MiningRequestSpec extends AnyFlatSpec with Matchers {
 
   it should "decode a valid extension field" in {
     val value = "11" * 33
-    val result = decode[MiningRequest](requestJson(Json.obj("key" -> "1000".asJson, "value" -> value.asJson)))
+    val result = decode[MiningRequest](requestJson(Json.obj("key" -> "0400".asJson, "value" -> value.asJson)))
 
     result shouldBe 'right
     val (key, decodedValue) = result.right.get.extension.get
-    key shouldBe Array[Byte](0x10, 0x00)
+    key shouldBe Array[Byte](0x04, 0x00)
     decodedValue shouldBe Array.fill(33)(0x11: Byte)
   }
 
-  it should "decode without extension field as before" in {
+  it should "decode without extension field or with a null one as before" in {
     val json = Json.obj("txs" -> Json.arr(), "pk" -> Json.fromString(pkHex))
 
     val result = decode[MiningRequest](json.noSpaces)
 
     result shouldBe 'right
     result.right.get.extension shouldBe None
+
+    val withNull = decode[MiningRequest](requestJson(Json.Null))
+    withNull shouldBe 'right
+    withNull.right.get.extension shouldBe None
   }
 
-  it should "decode a malformed extension field as absent" in {
+  it should "fail decoding with a malformed extension field" in {
     val malformed = Seq(
-      Json.Null,
-      Json.fromString("1000"),
+      Json.fromString("0400"),
       Json.arr(),
-      Json.obj("key" -> "1000".asJson),
+      Json.obj(),
+      Json.obj("key" -> "0400".asJson),
       Json.obj("value" -> "00".asJson),
       Json.obj("key" -> "zz".asJson, "value" -> "00".asJson),
-      Json.obj("key" -> "1000".asJson, "value" -> "0g".asJson),
-      Json.obj("key" -> 4096.asJson, "value" -> "00".asJson)
+      Json.obj("key" -> "0400".asJson, "value" -> "0g".asJson),
+      Json.obj("key" -> "0x0400".asJson, "value" -> "00".asJson),
+      Json.obj("key" -> "040".asJson, "value" -> "00".asJson),
+      Json.obj("key" -> 1024.asJson, "value" -> "00".asJson),
+      Json.obj("key" -> "0400".asJson, "value" -> Json.Null)
     )
     malformed.foreach { extension =>
-      val result = decode[MiningRequest](requestJson(extension))
-      result shouldBe 'right
-      result.right.get.extension shouldBe None
-      result.right.get.pk shouldBe pkHex
+      decode[MiningRequest](requestJson(extension)) shouldBe 'left
     }
   }
 
+  it should "decode a well-formed extension field the node will not write" in {
+    // the key and value sizes and the key space are checked by the API route, not by the decoder
+    val result = decode[MiningRequest](requestJson(Json.obj("key" -> "1000".asJson, "value" -> ("11" * 65).asJson)))
+
+    result shouldBe 'right
+    result.right.get.extension.get._1 shouldBe Array[Byte](0x10, 0x00)
+  }
+
   it should "encode and decode extension field" in {
-    val request = MiningRequest(Seq.empty, pkHex, Some(Array[Byte](0x10, 0x00) -> Array.fill(64)(7: Byte)))
+    val request = MiningRequest(Seq.empty, pkHex, Some(Array[Byte](0x04, 0x00) -> Array.fill(64)(7: Byte)))
 
     val json = request.asJson
-    json.hcursor.downField("extension").downField("key").as[String] shouldBe Right("1000")
+    json.hcursor.downField("extension").downField("key").as[String] shouldBe Right("0400")
     val decoded = decode[MiningRequest](json.noSpaces).right.get
     decoded.extension.get._1 shouldBe request.extension.get._1
     decoded.extension.get._2 shouldBe request.extension.get._2

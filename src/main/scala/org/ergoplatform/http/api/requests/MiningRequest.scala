@@ -12,9 +12,9 @@ import org.ergoplatform.settings.Algos
   *
   * @param txs      Transactions to include in the block candidate
   * @param pk       String Hexadecimal representation of public key to use as minerPk
-  * @param extension Optional key-value field to write into the candidate's extension section. Ignored (the
-  *                  candidate is built as without it) if it can not be written, see
-  *                  `CandidateGenerator.writableExtensionField`, or if it can not be decoded.
+  * @param extension Optional key-value field to write into the candidate's extension section, see
+  *                  `CandidateGenerator.checkExtensionField`. If present, it must be an object with base16 `key`
+  *                  and `value`, else the request does not decode. A null field is the same as no field.
   */
 case class MiningRequest(txs: Seq[ErgoTransaction], pk: String, extension: Option[(Array[Byte], Array[Byte])] = None)
 
@@ -28,12 +28,21 @@ object MiningRequest {
     }))
   }
 
+  private val hexDecoder: Decoder[Array[Byte]] = Decoder.decodeString.emapTry(Algos.decode(_))
+
+  private val extensionDecoder: Decoder[(Array[Byte], Array[Byte])] = { cursor =>
+    for {
+      key <- cursor.downField("key").as(hexDecoder)
+      value <- cursor.downField("value").as(hexDecoder)
+    } yield key -> value
+  }
+
   implicit val miningRequestDecoder: Decoder[MiningRequest] = { cursor =>
-    def hex(name: String): Option[Array[Byte]] =
-      cursor.downField("extension").downField(name).as[String].toOption.flatMap(Algos.decode(_).toOption)
     for {
       txs <- cursor.downField("txs").as[Seq[ErgoTransaction]]
       pk <- cursor.downField("pk").as[String]
-    } yield MiningRequest(txs, pk, for { k <- hex("key"); v <- hex("value") } yield k -> v)
+      // absent or null is None, anything else must decode
+      extension <- cursor.downField("extension").as(Decoder.decodeOption(extensionDecoder))
+    } yield MiningRequest(txs, pk, extension)
   }
 }

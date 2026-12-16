@@ -84,21 +84,28 @@ trait ModifiersCache extends ContainsModifiers[ErgoNodeViewModifier] {
 
 trait LRUCache extends ModifiersCache {
 
-  private val evictionQueue = mutable.Queue[K]()
+  private var nextGeneration: Long = 0L
+  private val keyGeneration = mutable.Map[K, Long]()
+  private val evictionQueue = mutable.Queue[(K, Long)]()
 
-  // The eviction queue can contain elements already removed, as we're not removing a key from it when
-  // the key is got removed from the cache. When size of eviction queue exceeds maximum size of the cache by
-  // the value below(so the queue contains at least "cleaningThreshold" keys aleady removed from the cache),
-  // complete scan and cleaning of removed keys happen.
+  // The eviction queue can contain stale entries for keys that were already removed or reinserted.
+  // Each put assigns a monotonic generation so stale queue entries are ignored on eviction and
+  // pruned once the queue exceeds maximum cache size by `cleaningThreshold`.
   private val cleaningThreshold = 50
 
 
   override protected def onPut(key: K): Unit = {
+    nextGeneration += 1L
+    keyGeneration.put(key, nextGeneration)
     // The key is not in cache until ModifiersCache.put returns from onPut.
     if (evictionQueue.size >= maxSize + cleaningThreshold) {
-      evictionQueue.dequeueAll(k => !cache.contains(k))
+      evictionQueue.dequeueAll { case (k, gen) => !keyGeneration.get(k).contains(gen) }
     }
-    evictionQueue.enqueue(key)
+    evictionQueue.enqueue((key, nextGeneration))
+  }
+
+  override protected def onRemove(key: K): Unit = {
+    keyGeneration.remove(key)
   }
 
   def cleanOverfull(): Seq[V] = {
@@ -106,7 +113,12 @@ trait LRUCache extends ModifiersCache {
     def removeUntilCorrectSize(acc: List[V]): List[V] = if (size <= maxSize || evictionQueue.isEmpty) {
       acc
     } else {
-      removeUntilCorrectSize(remove(evictionQueue.dequeue()).map(_ :: acc).getOrElse(acc))
+      val (k, gen) = evictionQueue.dequeue()
+      if (keyGeneration.get(k).contains(gen)) {
+        removeUntilCorrectSize(remove(k).map(_ :: acc).getOrElse(acc))
+      } else {
+        removeUntilCorrectSize(acc)
+      }
     }
 
     removeUntilCorrectSize(List())

@@ -1,16 +1,22 @@
 package org.ergoplatform.nodeView.history
 
 import org.ergoplatform.consensus.ProgressInfo
+import org.ergoplatform.mining.difficulty.DifficultySerializer
 import org.ergoplatform.modifiers.history.extension.{Extension, ExtensionCandidate}
 import org.ergoplatform.modifiers.history.HeaderChain
 import org.ergoplatform.modifiers.history.header.{Header, PreGenesisHeader}
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils._
+import org.ergoplatform.nodeView.history.storage.modifierprocessors.FullBlockProcessor
 import org.ergoplatform.modifiers.{BlockSection, ErgoFullBlock}
 import org.ergoplatform.nodeView.ErgoModifiersCache
 import org.ergoplatform.nodeView.state.StateType
+import org.ergoplatform.settings.Constants.HashLength
 import org.ergoplatform.utils.{ErgoCorePropertyTest, NoShrink}
-import org.ergoplatform.utils.ErgoCoreTestConstants.defaultExtension
+import org.ergoplatform.utils.ErgoCoreTestConstants.{defaultExtension, defaultMinerSecretNumber, powScheme}
 import org.ergoplatform.consensus.ModifierSemanticValidity._
+import scorex.crypto.hash.Digest32
+import scorex.db.ByteArrayWrapper
+import scorex.util.idToBytes
 
 import scala.collection.mutable.ArrayBuffer
 import scala.util.Random
@@ -807,6 +813,399 @@ class VerifyADHistorySpecification extends ErgoCorePropertyTest with NoShrink {
     history.append(deepEnoughHeader).isSuccess shouldBe true
 
     history.bestFullBlockOpt.value shouldBe chain.last
+  }
+
+  property("reportModifierIsInvalid selects surviving best header by cumulative score across height differences") {
+    val initialDiff = BigInt(1000000L)
+    var history = generateHistory(
+      verifyTransactions = true,
+      StateType.Digest,
+      PoPoWBootstrap = false,
+      blocksToKeep = 100,
+      epochLength = 2,
+      useLastEpochs = 2,
+      initialDiffOpt = Some(initialDiff)
+    )
+
+    def appendForkHeader(prev: Option[Header], ts: Long, tag: Byte): Header = {
+      val nBits = prev
+        .map(p => DifficultySerializer.encodeCompactBits(history.requiredDifficultyAfter(p)))
+        .getOrElse(DifficultySerializer.encodeCompactBits(initialDiff))
+      val extHash = Digest32 @@ Array.fill(32)(tag)
+      val header = nextHeader(prev, history.difficultyCalculator, extensionHash = extHash,
+        tsOpt = Some(ts), diffBitsOpt = Some(nBits), useRealTs = false)
+      history = history.append(header).get._1
+      header
+    }
+
+    val baseTs = System.currentTimeMillis() - 10000000L
+    val g = appendForkHeader(None, baseTs, 0)
+
+    // Slow fork B: 480s epoch (h2->h4 vs desired 240s) lowers difficulty at h5 (~500k) and h7.
+    val b2 = appendForkHeader(Some(g), baseTs + 1000L, 1)
+    val b3 = appendForkHeader(Some(b2), b2.timestamp + 240000L, 1)
+    val b4 = appendForkHeader(Some(b3), b3.timestamp + 240000L, 1)
+    val b5 = appendForkHeader(Some(b4), b4.timestamp + 240000L, 1)
+    val b6 = appendForkHeader(Some(b5), b5.timestamp + 240000L, 1)
+    val b7 = appendForkHeader(Some(b6), b6.timestamp + 240000L, 1)
+    val b8 = appendForkHeader(Some(b7), b7.timestamp + 240000L, 1)
+
+    // Fast fork A: 80s epoch (h2->h4 vs desired 240s) raises difficulty at h5 (~3M).
+    val a2 = appendForkHeader(Some(g), baseTs + 1000L, 2)
+    val a3 = appendForkHeader(Some(a2), a2.timestamp + 40000L, 2)
+    val a4 = appendForkHeader(Some(a3), a3.timestamp + 40000L, 2)
+    val a5 = appendForkHeader(Some(a4), a4.timestamp + 40000L, 2)
+    val a6 = appendForkHeader(Some(a5), a5.timestamp + 40000L, 2)
+    val c7 = appendForkHeader(Some(a6), a6.timestamp + 40000L, 3)
+
+    // Confirm genuine difficulty and score divergence across the epoch boundary.
+    a5.requiredDifficulty should be > b5.requiredDifficulty
+    val scoreA4 = history.scoreOf(a4.id).value
+    val scoreA6 = history.scoreOf(a6.id).value
+    val scoreB8 = history.scoreOf(b8.id).value
+    scoreA6 should be > scoreB8
+    scoreB8 should be > scoreA4
+
+    // Before invalidation, c7 (height 7) is best header even though b8 sits above it at height 8.
+    history.bestHeaderIdOpt shouldBe Some(c7.id)
+    history.headersHeight shouldBe c7.height
+
+    // Case 1: invalidating c7 leaves shorter-but-heavier a6 (height 6) vs taller-but-lighter b8 (height 8).
+    // Recovery must select a6 by cumulative score rather than taller b8.
+    history = history.reportModifierIsInvalid(
+      c7,
+      ProgressInfo[PM](Some(a6.id), Seq.empty, Seq.empty, Seq.empty)
+    ).get._1
+    history.bestHeaderIdOpt shouldBe Some(a6.id)
+    history.headersHeight shouldBe a6.height
+
+    // Case 2: invalidating a5 (and its descendant a6) leaves a4 (height 4) vs taller b8 (height 8,
+    // stored above old headersHeight=6) with score(b8) > score(a4). Recovery must scan above old
+    // headersHeight, select b8, and rewrite per-height best-chain rows down to genesis.
+    history = history.reportModifierIsInvalid(
+      a5,
+      ProgressInfo[PM](Some(a4.id), Seq.empty, Seq.empty, Seq.empty)
+    ).get._1
+    history.bestHeaderIdOpt shouldBe Some(b8.id)
+    history.headersHeight shouldBe b8.height
+    Seq(b2, b3, b4, b5, b6, b7, b8).foreach { bh =>
+      history.bestHeaderIdAtHeight(bh.height) shouldBe Some(bh.id)
+      history.isInBestChain(bh.id) shouldBe true
+    }
+    history.isInBestChain(c7.id) shouldBe false
+    history.isInBestChain(a6.id) shouldBe false
+    history.isInBestChain(a5.id) shouldBe false
+  }
+
+  private case class EpochDivergentFullForks(
+    history: ErgoHistory,
+    genesis: ErgoFullBlock,
+    slowChain: Seq[ErgoFullBlock],
+    fastChain: Seq[ErgoFullBlock],
+    fastTip: ErgoFullBlock
+  )
+
+  private def buildEpochDivergentFullForks(appendFastTipHeader: Boolean): EpochDivergentFullForks = {
+    val initialDiff = BigInt(1000000L)
+    var history = generateHistory(
+      verifyTransactions = true,
+      StateType.Digest,
+      PoPoWBootstrap = false,
+      blocksToKeep = 100,
+      epochLength = 2,
+      useLastEpochs = 2,
+      initialDiffOpt = Some(initialDiff)
+    )
+    history.writeMinimalFullBlockHeight(GenesisHeight)
+    history.isHeadersChainSyncedVar = true
+
+    val baseTxs = genChain(1).head.blockTransactions.txs
+
+    def makeForkBlock(prev: Option[ErgoFullBlock], ts: Long, tag: Byte): ErgoFullBlock = {
+      val tagExt = defaultExtension ++ ExtensionCandidate(Seq(Array(0: Byte, 2: Byte) -> Array(tag, 0: Byte)))
+      val seed = nextBlock(prev, baseTxs, tagExt)
+      val nBits = prev
+        .map(p => DifficultySerializer.encodeCompactBits(history.requiredDifficultyAfter(p.header)))
+        .getOrElse(DifficultySerializer.encodeCompactBits(initialDiff))
+      powScheme.proveBlock(
+        prev.map(_.header),
+        Header.InitialVersion,
+        nBits,
+        seed.header.stateRoot,
+        seed.adProofs.get.proofBytes,
+        seed.blockTransactions.txs,
+        ts,
+        ExtensionCandidate(seed.extension.fields),
+        seed.header.votes,
+        defaultMinerSecretNumber
+      ).get
+    }
+
+    def appendForkBlockHeader(prev: Option[ErgoFullBlock], ts: Long, tag: Byte): ErgoFullBlock = {
+      val block = makeForkBlock(prev, ts, tag)
+      history = history.append(block.header).get._1
+      block
+    }
+
+    val baseTs = System.currentTimeMillis() - 10000000L
+    val g = appendForkBlockHeader(None, baseTs, 0)
+
+    // Slow fork B: 480s epoch (h2->h4 vs desired 240s) lowers difficulty at h5 and h7.
+    val b2 = appendForkBlockHeader(Some(g), baseTs + 1000L, 1)
+    val b3 = appendForkBlockHeader(Some(b2), b2.header.timestamp + 240000L, 1)
+    val b4 = appendForkBlockHeader(Some(b3), b3.header.timestamp + 240000L, 1)
+    val b5 = appendForkBlockHeader(Some(b4), b4.header.timestamp + 240000L, 1)
+    val b6 = appendForkBlockHeader(Some(b5), b5.header.timestamp + 240000L, 1)
+    val b7 = appendForkBlockHeader(Some(b6), b6.header.timestamp + 240000L, 1)
+    val b8 = appendForkBlockHeader(Some(b7), b7.header.timestamp + 240000L, 1)
+    val slowChain = Seq(b2, b3, b4, b5, b6, b7, b8)
+
+    // Fast fork A: 80s epoch (h2->h4 vs desired 240s) raises difficulty at h5.
+    val a2 = appendForkBlockHeader(Some(g), baseTs + 1000L, 2)
+    val a3 = appendForkBlockHeader(Some(a2), a2.header.timestamp + 40000L, 2)
+    val a4 = appendForkBlockHeader(Some(a3), a3.header.timestamp + 40000L, 2)
+    val a5 = appendForkBlockHeader(Some(a4), a4.header.timestamp + 40000L, 2)
+    val a6 = appendForkBlockHeader(Some(a5), a5.header.timestamp + 40000L, 2)
+    val fastChain = Seq(a2, a3, a4, a5, a6)
+
+    val c7 = makeForkBlock(Some(a6), a6.header.timestamp + 40000L, 3)
+    if (appendFastTipHeader) {
+      history = history.append(c7.header).get._1
+    }
+
+    a5.header.requiredDifficulty should be > b5.header.requiredDifficulty
+    history.scoreOf(a6.id).value should be > history.scoreOf(b8.id).value
+    history.scoreOf(b8.id).value should be > history.scoreOf(a5.id).value
+    history.scoreOf(b8.id).value should be > history.scoreOf(a4.id).value
+
+    EpochDivergentFullForks(history, g, slowChain, fastChain, c7)
+  }
+
+  property("updateStorage allows applying a taller-but-lighter best full chain") {
+    val fixture = buildEpochDivergentFullForks(appendFastTipHeader = false)
+    var history = fixture.history
+    try {
+      val a6 = fixture.fastChain.last
+      val b8 = fixture.slowChain.last
+
+      history.bestHeaderIdOpt shouldBe Some(a6.id)
+      history.headersHeight shouldBe a6.header.height
+
+      // Full blocks on slow fork B reach height 8 > headersHeight (6) while score(b8) < score(a6).
+      history = applyChain(history, fixture.genesis +: fixture.slowChain)
+
+      history.bestFullBlockIdOpt shouldBe Some(b8.id)
+      history.bestFullBlockOpt.value shouldBe b8
+      history.fullBlockHeight shouldBe b8.header.height
+      history.bestHeaderIdOpt shouldBe Some(a6.id)
+      history.headersHeight shouldBe a6.header.height
+      history.fullBlockHeight should be > history.headersHeight
+    } finally {
+      history.closeStorage()
+    }
+  }
+
+  property("updateStorage rejects a best full block exceeding best header score without updating best full pointer") {
+    val fixture = buildEpochDivergentFullForks(appendFastTipHeader = false)
+    var history = fixture.history
+    try {
+      val b8 = fixture.slowChain.last
+      val Seq(a2, a3, a4, a5, a6) = fixture.fastChain
+
+      // Simulate a stale lighter BestHeaderKey (as persisted by pre-fix height-based invalidation).
+      val bestHeaderKey = ByteArrayWrapper(Array.fill(HashLength)(Header.modifierTypeId))
+      history.historyStorage.insert(Array(bestHeaderKey -> idToBytes(b8.id)), BlockSection.emptyArray).get
+      history.bestHeaderIdOpt shouldBe Some(b8.id)
+      history.headersHeight shouldBe b8.header.height
+
+      history = applyChain(history, fixture.genesis +: fixture.slowChain)
+      history.bestFullBlockIdOpt shouldBe Some(b8.id)
+
+      // Apply full blocks a2..a5 (score(a5) < score(b8)) and partial sections of a6 (height 6 < 8, score(a6) > score(b8)).
+      history = applyChain(history, Seq(a2, a3, a4, a5))
+      history.bestFullBlockIdOpt shouldBe Some(b8.id)
+      history = history.append(a6.blockTransactions).get._1
+      history = history.append(a6.extension).get._1
+      history.bestFullBlockIdOpt shouldBe Some(b8.id)
+
+      // Completing a6 proposes a best full block whose score exceeds bestHeaderScore(b8).
+      // updateStorage must reject it before mutating storage or BestFullBlockKey.
+      val finalSection = a6.adProofs.value
+      val rejected = history.append(finalSection)
+      rejected.isFailure shouldBe true
+      rejected.failed.get.getMessage should include("Best header score")
+      history.bestFullBlockIdOpt shouldBe Some(b8.id)
+      history.bestFullBlockOpt.value shouldBe b8
+      history.contains(finalSection.id) shouldBe false
+      FullBlockProcessor.isInBestFullChain(history.historyStorage, a6.id) shouldBe false
+      FullBlockProcessor.isInBestFullChain(history.historyStorage, b8.id) shouldBe true
+
+      // Once a higher-scoring header reconciles BestHeaderKey, the previously rejected section applies cleanly.
+      history = history.append(fixture.fastTip.header).get._1
+      history.bestHeaderIdOpt shouldBe Some(fixture.fastTip.id)
+      history = history.append(finalSection).get._1
+      history.bestFullBlockIdOpt shouldBe Some(a6.id)
+      history.bestFullBlockOpt.value shouldBe a6
+    } finally {
+      history.closeStorage()
+    }
+  }
+
+  property("reportModifierIsInvalid on best full block preserves shorter-but-heavier surviving header fork") {
+    // Subcase 1: best full block is on taller-but-lighter fork B (b8) while shorter-but-heavier fork A (a6) is best header.
+    val fixture1 = buildEpochDivergentFullForks(appendFastTipHeader = false)
+    var history1 = fixture1.history
+    try {
+      val a6 = fixture1.fastChain.last
+      val b7 = fixture1.slowChain.init.last
+      val b8 = fixture1.slowChain.last
+
+      history1 = applyChain(history1, fixture1.genesis +: fixture1.slowChain)
+      history1.bestHeaderIdOpt shouldBe Some(a6.id)
+      history1.bestFullBlockIdOpt shouldBe Some(b8.id)
+
+      val (recovered1, progress1) = history1.reportModifierIsInvalid(
+        b8.blockTransactions,
+        ProgressInfo[PM](Some(b7.id), Seq(b8), Seq.empty, Seq.empty)
+      ).get
+      history1 = recovered1
+      progress1.branchPoint shouldBe Some(b7.id)
+      progress1.toRemove.map(_.id) shouldBe Seq(b8.id)
+      progress1.toApply shouldBe empty
+      history1.bestHeaderIdOpt shouldBe Some(a6.id)
+      history1.headersHeight shouldBe a6.header.height
+      history1.bestFullBlockIdOpt shouldBe Some(b7.id)
+      history1.bestFullBlockOpt.value shouldBe b7
+      history1.isInBestChain(a6.id) shouldBe true
+      FullBlockProcessor.isInBestFullChain(history1.historyStorage, b7.id) shouldBe true
+      FullBlockProcessor.isInBestFullChain(history1.historyStorage, b8.id) shouldBe false
+      history1.isSemanticallyValid(b8.id) shouldBe Invalid
+    } finally {
+      history1.closeStorage()
+    }
+
+    // Subcase 2: best full block and best header are c7 (height 7 on a6) while taller-but-lighter b2..b8 headers exist.
+    val fixture2 = buildEpochDivergentFullForks(appendFastTipHeader = true)
+    var history2 = fixture2.history
+    try {
+      val a6 = fixture2.fastChain.last
+      val c7 = fixture2.fastTip
+
+      history2 = applyChain(history2, fixture2.genesis +: (fixture2.fastChain :+ c7))
+      history2.bestHeaderIdOpt shouldBe Some(c7.id)
+      history2.bestFullBlockIdOpt shouldBe Some(c7.id)
+
+      val (recovered2, progress2) = history2.reportModifierIsInvalid(
+        c7.blockTransactions,
+        ProgressInfo[PM](Some(a6.id), Seq(c7), Seq.empty, Seq.empty)
+      ).get
+      history2 = recovered2
+      progress2.branchPoint shouldBe Some(a6.id)
+      progress2.toRemove.map(_.id) shouldBe Seq(c7.id)
+      progress2.toApply shouldBe empty
+      history2.bestHeaderIdOpt shouldBe Some(a6.id)
+      history2.headersHeight shouldBe a6.header.height
+      history2.bestFullBlockIdOpt shouldBe Some(a6.id)
+      history2.bestFullBlockOpt.value shouldBe a6
+      fixture2.fastChain.foreach { b =>
+        history2.bestHeaderIdAtHeight(b.header.height) shouldBe Some(b.id)
+        FullBlockProcessor.isInBestFullChain(history2.historyStorage, b.id) shouldBe true
+      }
+      history2.isInBestChain(c7.id) shouldBe false
+      FullBlockProcessor.isInBestFullChain(history2.historyStorage, c7.id) shouldBe false
+      history2.isSemanticallyValid(c7.id) shouldBe Invalid
+    } finally {
+      history2.closeStorage()
+    }
+  }
+
+  property("reportModifierIsInvalid continues past minScanHeight when fork row has multiple valid headers") {
+    val initialDiff = BigInt(1000000L)
+    val forkWindow = 2
+    var history = generateHistory(
+      verifyTransactions = true,
+      StateType.Digest,
+      PoPoWBootstrap = false,
+      blocksToKeep = 100,
+      keepVersions = forkWindow,
+      epochLength = forkWindow,
+      useLastEpochs = 2,
+      initialDiffOpt = Some(initialDiff)
+    )
+    try {
+      def appendForkHeader(prev: Option[Header], ts: Long, tag: Byte): Header = {
+        val nBits = prev
+          .map(p => DifficultySerializer.encodeCompactBits(history.requiredDifficultyAfter(p)))
+          .getOrElse(DifficultySerializer.encodeCompactBits(initialDiff))
+        val extHash = Digest32 @@ Array.fill(32)(tag)
+        val header = nextHeader(prev, history.difficultyCalculator, extensionHash = extHash,
+          tsOpt = Some(ts), diffBitsOpt = Some(nBits), useRealTs = false)
+        history = history.append(header).get._1
+        header
+      }
+
+      val baseTs = System.currentTimeMillis() - 10000000L
+      val g = appendForkHeader(None, baseTs, 0)
+
+      // Slow fork B (90s blocks vs 60s desired) lowers difficulty at h5..h9 so
+      // score(b8) < score(a6) < score(b9).
+      val b2 = appendForkHeader(Some(g), baseTs + 90000L, 1)
+      val b3 = appendForkHeader(Some(b2), b2.timestamp + 90000L, 1)
+      val b4 = appendForkHeader(Some(b3), b3.timestamp + 90000L, 1)
+      val b5 = appendForkHeader(Some(b4), b4.timestamp + 90000L, 1)
+      val b6 = appendForkHeader(Some(b5), b5.timestamp + 90000L, 1)
+      val b7 = appendForkHeader(Some(b6), b6.timestamp + 90000L, 1)
+      val b8 = appendForkHeader(Some(b7), b7.timestamp + 90000L, 1)
+      val b9 = appendForkHeader(Some(b8), b8.timestamp + 90000L, 1)
+
+      // Sibling d7 at height 7 (= minScanHeight = 9 - 2) creates a second valid header on the
+      // minScanHeight row with score(d7) = score(b7) < score(b8), so neither header at height 7
+      // beats bestOpt(b8) and continuation past minScanHeight depends on needValidCount.
+      val d7 = appendForkHeader(Some(b6), b6.timestamp + 90000L, 4)
+
+      // Fast fork A (50s blocks) raises difficulty at h5..h6 so score(b8) < score(a6) < score(b9),
+      // placing the heavier surviving tip a6 (height 6) strictly below minScanHeight (height 7).
+      val a2 = appendForkHeader(Some(g), baseTs + 1000L, 2)
+      val a3 = appendForkHeader(Some(a2), a2.timestamp + 50000L, 2)
+      val a4 = appendForkHeader(Some(a3), a3.timestamp + 50000L, 2)
+      val a5 = appendForkHeader(Some(a4), a4.timestamp + 50000L, 2)
+      val a6 = appendForkHeader(Some(a5), a5.timestamp + 50000L, 2)
+
+      val minScanHeight = b9.height - forkWindow
+      minScanHeight should be > GenesisHeight
+      a6.height should be < minScanHeight
+      history.bestHeaderIdOpt shouldBe Some(b9.id)
+      history.headersHeight shouldBe b9.height
+      history.headerIdsAtHeight(minScanHeight) should contain allOf (b7.id, d7.id)
+      history.headerIdsAtHeight(minScanHeight).size shouldBe 2
+
+      val scoreB7 = history.scoreOf(b7.id).value
+      val scoreD7 = history.scoreOf(d7.id).value
+      val scoreB8 = history.scoreOf(b8.id).value
+      val scoreA6 = history.scoreOf(a6.id).value
+      val scoreB9 = history.scoreOf(b9.id).value
+      scoreB9 should be > scoreA6
+      scoreA6 should be > scoreB8
+      scoreB8 should be > scoreB7
+      scoreB8 should be > scoreD7
+
+      history = history.reportModifierIsInvalid(
+        b9,
+        ProgressInfo[PM](Some(b8.id), Seq.empty, Seq.empty, Seq.empty)
+      ).get._1
+
+      history.bestHeaderIdOpt shouldBe Some(a6.id)
+      history.headersHeight shouldBe a6.height
+      Seq(a2, a3, a4, a5, a6).foreach { ah =>
+        history.bestHeaderIdAtHeight(ah.height) shouldBe Some(ah.id)
+        history.isInBestChain(ah.id) shouldBe true
+      }
+      history.isInBestChain(b9.id) shouldBe false
+      history.isInBestChain(b8.id) shouldBe false
+      history.isSemanticallyValid(b9.id) shouldBe Invalid
+    } finally {
+      history.closeStorage()
+    }
   }
 
 }

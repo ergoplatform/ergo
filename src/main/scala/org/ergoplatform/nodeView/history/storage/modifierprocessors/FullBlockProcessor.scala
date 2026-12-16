@@ -13,7 +13,7 @@ import scorex.util.{ModifierId, bytesToId, idToBytes}
 
 import scala.annotation.tailrec
 import scala.collection.immutable.TreeMap
-import scala.util.{Failure, Success, Try}
+import scala.util.{Failure, Try}
 
 /**
   * Contains functions required by History to process Transactions and Proofs when we have them.
@@ -241,13 +241,19 @@ trait FullBlockProcessor extends HeadersProcessor {
   private def updateStorage(newModRow: BlockSection,
                             bestFullHeaderId: ModifierId,
                             additionalIndexes: Seq[(ByteArrayWrapper, Array[Byte])]): Try[Unit] = {
-    val indicesToInsert = Array(BestFullBlockKey -> idToBytes(bestFullHeaderId)) ++ additionalIndexes
-    historyStorage.insert(indicesToInsert, Array(newModRow)).flatMap { _ =>
-      if (headersHeight >= fullBlockHeight)
-        Success(())
-      else
-        Failure(new RuntimeException(s"Headers height $headersHeight should be >= " +
-          s"full height $fullBlockHeight"))
+    val bestHeaderScoreOpt = bestHeaderIdOpt.flatMap(scoreOf)
+    val bestFullScoreOpt = scoreOf(bestFullHeaderId)
+    val scoreConsistent = (bestHeaderScoreOpt, bestFullScoreOpt) match {
+      case (Some(headerScore), Some(fullScore)) => headerScore >= fullScore
+      case _ => headersHeight >= heightOf(bestFullHeaderId).getOrElse(EmptyHistoryHeight)
+    }
+    if (!scoreConsistent) {
+      Failure(new RuntimeException(
+        s"Best header score $bestHeaderScoreOpt (height $headersHeight) should be >= " +
+          s"best full block score $bestFullScoreOpt (height ${heightOf(bestFullHeaderId).getOrElse(EmptyHistoryHeight)})"))
+    } else {
+      val indicesToInsert = Array(BestFullBlockKey -> idToBytes(bestFullHeaderId)) ++ additionalIndexes
+      historyStorage.insert(indicesToInsert, Array(newModRow))
     }
   }
 

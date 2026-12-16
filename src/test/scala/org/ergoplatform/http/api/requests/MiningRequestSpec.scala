@@ -112,4 +112,59 @@ class MiningRequestSpec extends AnyFlatSpec with Matchers {
     decodedRequest.pk shouldBe "fedcba9876543210"
   }
 
+  private val pkHex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+  private def requestJson(extension: Json): String =
+    Json.obj("txs" -> Json.arr(), "pk" -> Json.fromString(pkHex), "extension" -> extension).noSpaces
+
+  it should "decode a valid extension field" in {
+    val value = "11" * 33
+    val result = decode[MiningRequest](requestJson(Json.obj("key" -> "1000".asJson, "value" -> value.asJson)))
+
+    result shouldBe 'right
+    val (key, decodedValue) = result.right.get.extension.get
+    key shouldBe Array[Byte](0x10, 0x00)
+    decodedValue shouldBe Array.fill(33)(0x11: Byte)
+  }
+
+  it should "decode without extension field as before" in {
+    val json = Json.obj("txs" -> Json.arr(), "pk" -> Json.fromString(pkHex))
+
+    val result = decode[MiningRequest](json.noSpaces)
+
+    result shouldBe 'right
+    result.right.get.extension shouldBe None
+  }
+
+  it should "decode a malformed extension field as absent" in {
+    val malformed = Seq(
+      Json.Null,
+      Json.fromString("1000"),
+      Json.arr(),
+      Json.obj("key" -> "1000".asJson),
+      Json.obj("value" -> "00".asJson),
+      Json.obj("key" -> "zz".asJson, "value" -> "00".asJson),
+      Json.obj("key" -> "1000".asJson, "value" -> "0g".asJson),
+      Json.obj("key" -> 4096.asJson, "value" -> "00".asJson)
+    )
+    malformed.foreach { extension =>
+      val result = decode[MiningRequest](requestJson(extension))
+      result shouldBe 'right
+      result.right.get.extension shouldBe None
+      result.right.get.pk shouldBe pkHex
+    }
+  }
+
+  it should "encode and decode extension field" in {
+    val request = MiningRequest(Seq.empty, pkHex, Some(Array[Byte](0x10, 0x00) -> Array.fill(64)(7: Byte)))
+
+    val json = request.asJson
+    json.hcursor.downField("extension").downField("key").as[String] shouldBe Right("1000")
+    val decoded = decode[MiningRequest](json.noSpaces).right.get
+    decoded.extension.get._1 shouldBe request.extension.get._1
+    decoded.extension.get._2 shouldBe request.extension.get._2
+
+    MiningRequest(Seq.empty, pkHex).asJson.hcursor.downField("extension").succeeded shouldBe false
+  }
+
 }

@@ -68,7 +68,7 @@ case class MiningApiRoute(miner: ActorRef,
         BadRequest("Could not decode hexadecimal string for given public key")
       case Success(pk) =>
         val prepareCmd = CandidateGenerator.GenerateCandidate(txsAndPk.txs, reply = true,
-          forced = false, Some(ProveDlog.apply(pk)))
+          forced = false, Some(ProveDlog.apply(pk)), txsAndPk.extension)
         val candidateF = miner.askWithStatus(prepareCmd).mapTo[Candidate].map(_.externalVersion)
         ApiResponse(candidateF)
     }

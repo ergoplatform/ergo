@@ -2058,21 +2058,19 @@ components:
           example: 'cd665e49c834b0c25574fcb19a158d836f3f2aad8e91ac195f972534c25449b3'
         levels:
           type: array
+          description: Proof levels from the leaf up to the root
           items:
-            type: array
-            description: pairs of hash and side of hash
-            example: ['018b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337', 0]
-            items:
-              anyOf:
-                - description: hash
-                  type: string
-                - description: side of hash
-                  type: integer
-          example: [['018b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337', 0]]
+            type: string
+            format: base16
+            description: >-
+              Side byte then the 32-byte sibling digest. Side 0 means the sibling is on the right of the node
+              computed so far, side 1 means it is on the left
+            example: '018b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337'
+          example: ['018b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337']
 
     ProofOfUpcomingTransactions:
       type: object
-      description: Proof that a block corresponding to given header without PoW contains some transactions
+      description: Proof that a block corresponding to given header without PoW contains some transactions and/or an extension field
       required:
         - msgPreimage
         - txProofs
@@ -2086,6 +2084,12 @@ components:
           description: Merkle proofs of transactions included into blocks (not necessarily all the block transactions)
           items:
             $ref: '#/components/schemas/MerkleProof'
+        extensionProof:
+          description: >-
+            Merkle proof of the extension field requested in MiningRequest, present only if the field was written.
+            The leaf is the key length byte (0x02), then the key, then the value. The proof is against the extension
+            root in the header given by msgPreimage
+          $ref: '#/components/schemas/MerkleProof'
 
     WorkMessage:
       description: Block candidate related data for external miner to perform work
@@ -2581,6 +2585,25 @@ components:
           type: string
           format: base16
           example: '020000000000000000000000000000000000000000000000000000000000000001'
+        extension:
+          description: >-
+            Optional key-value field to write first into the candidate's extension section, for example a
+            merged-mining or sidechain commitment. Written only if the key is 2 bytes long and does not start with
+            0x00, 0x01 or 0x02 (key spaces written by the node), and the value is at most 64 bytes long; otherwise
+            ignored, as is a field which can not be decoded
+          type: object
+          required:
+            - key
+            - value
+          properties:
+            key:
+              type: string
+              format: base16
+              example: '1000'
+            value:
+              type: string
+              format: base16
+              example: '0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20'
 
     FeeHistogramBin:
       description: Fee histogram bin

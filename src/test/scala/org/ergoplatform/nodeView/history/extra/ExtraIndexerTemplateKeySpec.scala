@@ -8,6 +8,8 @@ import org.ergoplatform.modifiers.mempool.ErgoTransaction
 import org.ergoplatform.nodeView.history.ErgoHistory
 import org.ergoplatform.nodeView.history.extra.IndexedContractTemplateSerializer.hashTreeTemplate
 import org.ergoplatform.nodeView.history.extra.IndexedErgoAddressSerializer.hashErgoTree
+import org.ergoplatform.nodeView.history.extra.IndexedTokenSerializer.uniqueId
+import org.ergoplatform.nodeView.history.extra.SegmentSerializer.boxSegmentId
 import org.ergoplatform.nodeView.state.{StateType, UtxoStateReader}
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
 import org.ergoplatform.settings.{Algos, CheckpointSettings, Constants, ErgoSettings}
@@ -16,12 +18,15 @@ import org.ergoplatform.utils.generators.ValidBlocksGenerators.{createUtxoState,
 import org.ergoplatform.utils.{ErgoCorePropertyTest, NodeViewTestConfig, NodeViewTestOps, RandomWrapper, untilTimeout}
 import scorex.util.{ModifierId, bytesToId}
 import scorex.util.encode.Base16
+import sigma.Colls
 import sigma.ast.ErgoTree
 import sigma.interpreter.ProverResult
 import sigma.serialization.ErgoTreeSerializer
+import sigmastate.eval.Extensions._
 
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration._
+import scala.util.Try
 
 /**
   * When an [[sigma.ast.ErgoTree]] carries the size flag but its constant section can not be read,
@@ -32,6 +37,17 @@ import scala.concurrent.duration._
   * loses the address record to the template record. These tests pin the key derivation and run the
   * production [[ExtraIndexer]] against a real node view holder (history and UTXO state) to check
   * that both records exist, each under its own key, after payments, a spend and chain switches.
+  *
+  * A second group of tests covers audit id T03: for a tree the node can not parse, sigma's
+  * `template` re-reads the declared bytes and returns the script body as the author wrote
+  * it, so the author chose the template key and could set it to the key of any other
+  * extra-index row (token, address segment, schema marker), which the indexer then
+  * overwrote with a fresh template record. The fix keys unparsed trees by their full
+  * bytes (the fallback key), and the T03 properties pin that the forged byte layouts no
+  * longer collide with the token, schema and segment keys, that a live forged payment
+  * leaves the token row intact, and that a wrong-typed row under a segment key still
+  * reads as a missing segment (what `Segment.findAndModBox` spins on forever) for rows
+  * forged before the fix.
   */
 class ExtraIndexerTemplateKeySpec extends ErgoCorePropertyTest with NodeViewTestOps {
 
@@ -87,6 +103,88 @@ class ExtraIndexerTemplateKeySpec extends ErgoCorePropertyTest with NodeViewTest
     templateKey.toString shouldBe "b26e420014c341c78e4f3441df9cf5a18311a31d996b7aa8017336c7330cbcca"
     hashTreeTemplate(treeFromBytes("1804016f0000")).toString shouldBe "843ab2d9a89c2b37857f0ecb7d0be635c0722815c1dd08fbf5ce94a6fa580c07"
     hashTreeTemplate(treeFromBytes("180401700000")).toString shouldBe "f19853ac3cdad1df6c01b2c49fa30db01fd33b21941e3045ee55b9e78f776b8b"
+  }
+
+  /** Unsigned LEB128, as `SigmaByteWriter.putUInt` writes the tree size. */
+  private def uvarint(n: Int): Array[Byte] = {
+    var x = n
+    val b = ArrayBuffer.empty[Byte]
+    do {
+      var byte = (x & 0x7f).toByte
+      x >>>= 7
+      if (x != 0) byte = (byte | 0x80).toByte
+      b += byte
+    } while (x != 0)
+    b.toArray
+  }
+
+  /**
+    * A tree with the size flag (header 0x08) and a body the author chose. The body must
+    * fail to parse with a `ValidationException`; then sigma keeps the bytes in an
+    * `UnparsedErgoTree` and `template` returns the body unchanged.
+    */
+  private def forgedTree(body: Array[Byte]): ErgoTree =
+    ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(Array(8.toByte) ++ uvarint(body.length) ++ body)
+
+  /**
+    * Not every byte string qualifies: some bodies parse, some fail with another exception
+    * (which rejects the whole transaction). Only an `UnparsedErgoTree` whose `template`
+    * is the written body gave the key to the author before the fix.
+    */
+  private def forgeable(body: Array[Byte]): Boolean =
+    Try(forgedTree(body)).map(t => t.root.isLeft && t.template.sameElements(body)).getOrElse(false)
+
+  /** A token id whose `id + "token"` body fails to parse with a `ValidationException`. */
+  private val forgedTokenRowId: ModifierId =
+    bytesToId(Base16.decode("91da889f910cc961be4ca11f1e847bdd6b59d804a341413f974a5717a7e37d3d").get)
+
+  /** An address id whose `id + " box segment 0"` body fails to parse with a `ValidationException`. */
+  private val forgedSegmentRowId: ModifierId =
+    bytesToId(Base16.decode("27ec0f3a81230a3d305cbfc2e3a9b8674482194aa0dc44462c413e5dde366b08").get)
+
+  /** The key unparsed trees get after the fix: the fallback keyed by the full tree bytes. */
+  private def fallbackKey(tree: ErgoTree): ModifierId =
+    bytesToId(Algos.hash(hashErgoTree(tree) + "template"))
+
+  property("a script body chosen by the author does not become the template key of a token row") {
+    val body = (forgedTokenRowId + "token").getBytes // preimage of IndexedToken.uniqueId(forgedTokenRowId)
+    val tree = forgedTree(body)
+
+    tree.root.isLeft shouldBe true // kept as UnparsedErgoTree
+    tree.bytes shouldBe (Array(8.toByte) ++ uvarint(body.length) ++ body) // declared bytes kept
+    tree.template shouldBe body // sigma still returns the body as written...
+    hashTreeTemplate(tree) shouldBe fallbackKey(tree) // ...but the key derives from the full bytes
+    hashTreeTemplate(tree) should not be uniqueId(forgedTokenRowId) // the token row key before the fix
+    hashTreeTemplate(tree) should not be hashErgoTree(tree) // not its own address key
+  }
+
+  property("the schema marker key is not forgeable with the constant-section layout") {
+    // "schema version" is 14 bytes; read as a script body under a plain size-flagged
+    // header it does not fail with a ValidationException but overruns the reader, which
+    // rejects the whole transaction, so the attack needs a decoy constant section
+    an[ArrayIndexOutOfBoundsException] should be thrownBy forgedTree("schema version".getBytes)
+
+    // header 0x18 (size + constant segregation), size 272, 128 constants of SLong 0, then the body
+    val tree = treeFromBytes("1890028001" + ("0400" * 128) + Base16.encode("schema version".getBytes))
+    tree.root.isLeft shouldBe true
+    tree.template shouldBe "schema version".getBytes
+    // before the fix this was ExtraIndexer.SchemaVersionKey; a template row there is not
+    // a 4-byte version, so every restart wiped and rebuilt the whole extra index
+    hashTreeTemplate(tree) shouldBe fallbackKey(tree)
+    hashTreeTemplate(tree) should not be bytesToId(ExtraIndexer.SchemaVersionKey)
+  }
+
+  property("an address box-segment key is not forgeable the same way") {
+    // preimage of SegmentSerializer.boxSegmentId(forgedSegmentRowId, 0)
+    val body = (forgedSegmentRowId + " box segment 0").getBytes
+    val tree = forgedTree(body)
+
+    tree.root.isLeft shouldBe true
+    tree.template shouldBe body
+    // before the fix this was the segment key; a template row under it is read as a
+    // missing segment and the next spend from the address spins Segment.findAndModBox
+    hashTreeTemplate(tree) shouldBe fallbackKey(tree)
+    hashTreeTemplate(tree) should not be boxSegmentId(forgedSegmentRowId, 0)
   }
 
   /** A real node view holder and the production indexer, as in `ExtraIndexerAppliedBlocksSpec`. */
@@ -183,6 +281,9 @@ class ExtraIndexerTemplateKeySpec extends ErgoCorePropertyTest with NodeViewTest
     }
 
     def boxRecord(box: ErgoBox): Option[IndexedErgoBox] = getHistory.typedExtraIndexById[IndexedErgoBox](bytesToId(box.id))
+
+    /** What `/blockchain/token/byId` reads. */
+    def tokenRecord(tokenId: ModifierId): Option[IndexedToken] = getHistory.typedExtraIndexById[IndexedToken](uniqueId(tokenId))
 
     def addressRecord: Option[IndexedErgoAddress] = getHistory.typedExtraIndexById[IndexedErgoAddress](addressKey)
 
@@ -366,6 +467,62 @@ class ExtraIndexerTemplateKeySpec extends ErgoCorePropertyTest with NodeViewTest
       oldRecord shouldBe Some(List(firstNumber, droppedNumber))
       node.addressRecord shouldBe None
       node.templateRecord shouldBe None
+    }
+  }
+
+  property("a payment to a tree aimed at a token row leaves the token row intact") {
+    withNode() { node =>
+      // an anyone-can-spend box from the block, unspent within it, whose id forges a tree
+      val txs = validTransactionsFromBoxHolder(node.tipState.versionedBoxHolder, new RandomWrapper)._1
+      val spentByTxs = txs.flatMap(_.inputs).map(input => bytesToId(input.boxId)).toSet
+      val fresh = txs.flatMap(_.outputs).filter(box => box.ergoTree == Constants.TrueTree && !spentByTxs(bytesToId(box.id)))
+      val mintInput = fresh.find(box => forgeable((bytesToId(box.id) + "token").getBytes))
+        .getOrElse(fail("no box with a forgeable id in the generated transactions"))
+      val spare = fresh.find(box => bytesToId(box.id) != bytesToId(mintInput.id))
+        .getOrElse(fail("no second anyone-can-spend box in the generated transactions"))
+      val aimedTokenId = bytesToId(mintInput.id) // token id is the id of the first input's box
+
+      // mint a token in a first block and let the indexer write its token row
+      val mint = ErgoTransaction(IndexedSeq(Input(mintInput.id, ProverResult.empty)), IndexedSeq.empty,
+        IndexedSeq(new ErgoBoxCandidate(mintInput.value, Constants.TrueTree, mintInput.creationHeight,
+          additionalTokens = Colls.fromItems(mintInput.id.toTokenId -> 100L))))
+      node.awaitIndexed(node.extendWith(txs :+ mint))
+      val mintBox = mint.outputs.head
+      val mintNumber = node.boxRecord(mintBox).get.globalIndex
+      node.tokenRecord(aimedTokenId).flatMap(_.amount) shouldBe Some(100L)
+      node.tokenRecord(aimedTokenId).map(_.boxes.toList) shouldBe Some(List(mintNumber))
+
+      // a second block pays to the forged tree; the output carries no tokens
+      val forged = forgedTree((aimedTokenId + "token").getBytes)
+      val pay = ErgoTransaction(IndexedSeq(Input(spare.id, ProverResult.empty)), IndexedSeq.empty,
+        IndexedSeq(new ErgoBoxCandidate(spare.value, forged, spare.creationHeight)))
+      node.awaitIndexed(node.extendWith(Seq(pay)))
+      val forgedNumber = node.boxRecord(pay.outputs.head).get.globalIndex
+
+      // the token row survives; no template row sits under its key
+      node.tokenRecord(aimedTokenId).flatMap(_.amount) shouldBe Some(100L)
+      node.tokenRecord(aimedTokenId).map(_.boxes.toList) shouldBe Some(List(mintNumber))
+      node.history.typedExtraIndexById[IndexedContractTemplate](uniqueId(aimedTokenId)) shouldBe None
+      // the forged box is indexed under the fallback template key of its tree
+      node.history.typedExtraIndexById[IndexedContractTemplate](hashTreeTemplate(forged))
+        .map(_.boxes.toList) shouldBe Some(List(forgedNumber))
+      // the chain is untouched: both boxes are unspent in the state
+      node.boxRecord(mintBox).flatMap(_.spendingTxIdOpt) shouldBe None
+      node.state.boxById(mintBox.id).isDefined shouldBe true
+      node.state.boxById(pay.outputs.head.id).isDefined shouldBe true
+    }
+  }
+
+  property("a template row under a segment key reads as a missing segment") {
+    withNode() { node =>
+      val segmentKey = boxSegmentId(hashErgoTree(Constants.TrueTree), 0)
+      node.history.historyStorage.insertExtraTry(Array.empty[(Array[Byte], Array[Byte])],
+        Array[ExtraIndex](IndexedContractTemplate(segmentKey, ArrayBuffer(1L)))).get
+
+      // this None is what Segment.findAndModBox spins on: its binary search updates
+      // low/high only inside foreach, so a wrong-typed segment row never terminates it
+      node.history.typedExtraIndexById[IndexedErgoAddress](segmentKey) shouldBe None
+      node.history.typedExtraIndexById[IndexedContractTemplate](segmentKey).isDefined shouldBe true
     }
   }
 }

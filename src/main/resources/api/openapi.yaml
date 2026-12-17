@@ -2070,9 +2070,36 @@ components:
                   type: integer
           example: [['018b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337', 0]]
 
+    MiningMerkleProof:
+      type: object
+      description: >-
+        Merkle proof for a leaf in a block candidate, as given by the mining API. Hashes are Blake2b256; the
+        leaf hash is the hash of the byte 0x00 then the leaf, a parent is the hash of the byte 0x01 then its children
+      required:
+        - leaf
+        - levels
+      properties:
+        leaf:
+          type: string
+          format: base16
+          description: Base16-encoded Merkle tree leaf bytes
+          example: 'cd665e49c834b0c25574fcb19a158d836f3f2aad8e91ac195f972534c25449b3'
+        levels:
+          type: array
+          description: Proof levels from the leaf up to the root
+          items:
+            type: string
+            format: base16
+            description: >-
+              Side byte then the sibling digest. Side 0 means the sibling is on the right of the node computed
+              so far, side 1 means it is on the left. The digest is left out when the sibling is an empty node
+              (a node without a pair), and the parent is then the hash of the byte 0x01 then the node alone
+            example: '008b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337'
+          example: ['008b7ae20a4acd23e3f1bf38671ce97103ad96d8f1c780b5e5e865e4873ae16337']
+
     ProofOfUpcomingTransactions:
       type: object
-      description: Proof that a block corresponding to given header without PoW contains some transactions
+      description: Proof that a block corresponding to given header without PoW contains some transactions and/or an extension field
       required:
         - msgPreimage
         - txProofs
@@ -2085,7 +2112,16 @@ components:
           type: array
           description: Merkle proofs of transactions included into blocks (not necessarily all the block transactions)
           items:
-            $ref: '#/components/schemas/MerkleProof'
+            $ref: '#/components/schemas/MiningMerkleProof'
+        extensionProof:
+          description: >-
+            Merkle proof of the extension field requested in MiningRequest, present only if the field was written.
+            The leaf is the key length byte (0x02), then the key, then the value. The proof is against the extension
+            root in the header given by msgPreimage. The node's check proves membership only; a verifier that needs
+            the field to be the first one must check that every level's side byte is 0 and that the leaf is 0x02,
+            the key, the value
+          allOf:
+            - $ref: '#/components/schemas/MiningMerkleProof'
 
     WorkMessage:
       description: Block candidate related data for external miner to perform work
@@ -2581,6 +2617,25 @@ components:
           type: string
           format: base16
           example: '020000000000000000000000000000000000000000000000000000000000000001'
+        extension:
+          description: >-
+            Optional key-value field to write first into the candidate's extension section, for example a
+            merged-mining or sidechain commitment. The key must be 2 bytes long and start with 0x04, the value
+            must be at most 64 bytes long. A present field that does not meet this, or is not an object with
+            base16 key and value, is answered with 400. A null field is the same as no field.
+          type: object
+          required:
+            - key
+            - value
+          properties:
+            key:
+              type: string
+              format: base16
+              example: '0400'
+            value:
+              type: string
+              format: base16
+              example: '0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20'
 
     FeeHistogramBin:
       description: Fee histogram bin
@@ -5312,6 +5367,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/WorkMessage'
+        '400':
+          description: The request can not be decoded, or its public key or extension field can not be used
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
         default:
           description: Error
           content:

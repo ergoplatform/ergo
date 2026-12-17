@@ -155,7 +155,15 @@ class MiningRequestSpec extends AnyFlatSpec with Matchers {
       Json.obj("key" -> "0400".asJson, "value" -> Json.Null)
     )
     malformed.foreach { extension =>
-      decode[MiningRequest](requestJson(extension)) shouldBe 'left
+      val result = decode[MiningRequest](requestJson(extension))
+      result shouldBe 'left
+      result.left.get.getMessage should not include "\tat "
+    }
+
+    Seq(Json.fromString("0400"), Json.arr()).foreach { extension =>
+      val message = decode[MiningRequest](requestJson(extension)).left.get.getMessage
+      message should include(".extension")
+      message should not include ".extension.key"
     }
   }
 

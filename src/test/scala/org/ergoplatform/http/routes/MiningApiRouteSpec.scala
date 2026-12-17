@@ -186,8 +186,19 @@ class MiningApiRouteSpec
     malformed.foreach { extension =>
       Post(prefix + "/candidateWithTxsAndPk", withExtension(extension)) ~> capturingRoute ~> check {
         status shouldBe StatusCodes.BadRequest
-        responseAs[Json].hcursor.downField("detail").as[String].right.get should startWith(
-          "The request content was malformed")
+        val detail = responseAs[Json].hcursor.downField("detail").as[String].right.get
+        detail should startWith("The request content was malformed")
+        detail should not include "\tat "
+        detail.length should be < 400
+      }
+    }
+
+    Seq(Json.fromString("not an object"), Json.arr()).foreach { extension =>
+      Post(prefix + "/candidateWithTxsAndPk", withExtension(extension)) ~> capturingRoute ~> check {
+        status shouldBe StatusCodes.BadRequest
+        val detail = responseAs[Json].hcursor.downField("detail").as[String].right.get
+        detail should include(".extension")
+        detail should not include ".extension.key"
       }
     }
     minerProbe.expectNoMessage(100.millis)

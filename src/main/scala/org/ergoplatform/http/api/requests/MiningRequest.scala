@@ -4,6 +4,7 @@ import io.circe.Decoder
 import io.circe.Encoder
 import io.circe.syntax._
 import io.circe.Json
+import io.circe.JsonObject
 import org.ergoplatform.modifiers.mempool.ErgoTransaction
 import org.ergoplatform.settings.Algos
 
@@ -28,10 +29,14 @@ object MiningRequest {
     }))
   }
 
-  private val hexDecoder: Decoder[Array[Byte]] = Decoder.decodeString.emapTry(Algos.decode(_))
+  // the reason only, emapTry would put the whole stack trace into the failure message
+  private val hexDecoder: Decoder[Array[Byte]] =
+    Decoder.decodeString.emap(s => Algos.decode(s).toEither.left.map(_.toString))
 
   private val extensionDecoder: Decoder[(Array[Byte], Array[Byte])] = { cursor =>
     for {
+      // not an object is reported as such, not as a missing key
+      _ <- cursor.as[JsonObject]
       key <- cursor.downField("key").as(hexDecoder)
       value <- cursor.downField("value").as(hexDecoder)
     } yield key -> value

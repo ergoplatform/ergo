@@ -492,6 +492,14 @@ class ErgoSettingsSpecification extends ErgoCorePropertyTest {
     }
   }
 
+  property("mainnet.conf parses cleanly and omits unused nipopowSuffix") {
+    val mainnetConfig = ConfigFactory.parseResources("mainnet.conf")
+    mainnetConfig.hasPath("ergo.node.nipopow.nipopowSuffix") shouldBe false
+    val resolved = mainnetConfig.withFallback(ConfigFactory.load()).resolve()
+    val mainnetSettings = ErgoSettingsReader.fromConfig(resolved)
+    mainnetSettings.nodeSettings.nipopowSettings shouldBe NipopowSettings(nipopowBootstrap = false, p2pNipopows = 2)
+  }
+
 }
 
 object ErgoSettingsReaderBootstrapProbe {

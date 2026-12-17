@@ -277,24 +277,28 @@ class CandidateGenerator(
         completeBlock(candidate.candidateBlock, solutionFor(candidate))
 
       val result: StatusReply[Unit] = {
-        val newBlock = state.cachedCandidate
-          .map(complete)
-          .filter(block => ergoSettings.chainSettings.powScheme.validate(block.header).isSuccess)
-          .getOrElse {
-            log.info(s"Using previous candidate as a solution: " + state.cachedPreviousCandidate)
-            complete(state.cachedPreviousCandidate.get)
-          }
-        log.info(s"New block mined, header: ${newBlock.header}")
-        ergoSettings.chainSettings.powScheme.validate(newBlock.header) match {
-          case Success(_) =>
+        val powScheme = ergoSettings.chainSettings.powScheme
+        // Try the current candidate first, then the previous one, as a late solution may be for it
+        val candidates = Seq(state.cachedCandidate, state.cachedPreviousCandidate).flatten
+        candidates.iterator
+          .map(candidate => candidate -> complete(candidate))
+          .find { case (_, block) => powScheme.validate(block.header).isSuccess } match {
+          case Some((candidate, newBlock)) =>
+            if (!state.cachedCandidate.exists(_ eq candidate)) {
+              log.info(s"Using previous candidate as a solution: " + candidate)
+            }
+            log.info(s"New block mined, header: ${newBlock.header}")
             sendToNodeView(newBlock)
             context.become(initialized(state.copy(solvedBlock = Some(newBlock))))
             StatusReply.success(())
-          case Failure(exception) =>
-            log.warn(s"Removing candidates due to invalid block", exception)
-            context.become(initialized(state.copy(cachedCandidate = None, cachedPreviousCandidate = None)))
+          case None =>
+            // The cached candidates are kept, as a solution that fits none of them says nothing about them
+            val exception = candidates.headOption
+              .flatMap(candidate => powScheme.validate(complete(candidate).header).failed.toOption)
+              .getOrElse(new Exception("no cached candidate"))
+            log.warn(s"Solution fits no cached candidate", exception)
             StatusReply.error(
-              new Exception(s"Invalid block mined: ${exception.getMessage}", exception)
+              new Exception(s"Invalid block mined, solution fits no cached candidate: ${exception.getMessage}", exception)
             )
         }
       }

@@ -1,5 +1,6 @@
 package org.ergoplatform.nodeView.mempool
 
+import org.ergoplatform.DataInput
 import org.ergoplatform.ErgoBox.BoxId
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
 import org.ergoplatform.settings.Constants.TrueTree
@@ -255,5 +256,46 @@ class OrderedTxPoolSpec extends AnyFlatSpec with Matchers with ErgoTestHelpers {
     val invalidated = orphaned.invalidate(UnconfirmedTransaction(fixture.b, None))
     assertConsistent(invalidated, expectedIds)
     invalidated.isInvalidated(fixture.b.id) shouldBe true
+  }
+
+  it should "propagate child weight to a parent referenced via data inputs" in {
+    val a = ErgoTransaction(
+      IndexedSeq(new org.ergoplatform.Input(deterministicRootId(7001), emptyProverResult)),
+      outputCandidates(2)
+    )
+    val poolWithA = ErgoMemPool.empty(settings).put(UnconfirmedTransaction(a, None))
+    val aWeightBefore = poolWithA.pool.transactionsRegistry(a.id).weight
+
+    val child = ErgoTransaction(
+      IndexedSeq(new org.ergoplatform.Input(deterministicRootId(7002), emptyProverResult)),
+      IndexedSeq(DataInput(a.outputs(0).id)),
+      outputCandidates(1, 2500000L)
+    )
+    val poolWithChild = poolWithA.put(UnconfirmedTransaction(child, None))
+    val childWeight = poolWithChild.pool.transactionsRegistry(child.id).weight
+
+    childWeight should be > 0L
+    poolWithChild.pool.transactionsRegistry(a.id).weight shouldBe aWeightBefore + childWeight
+  }
+
+  it should "count a box id once when it is both an input and a data input" in {
+    val a = ErgoTransaction(
+      IndexedSeq(new org.ergoplatform.Input(deterministicRootId(7003), emptyProverResult)),
+      outputCandidates(2)
+    )
+    val poolWithA = ErgoMemPool.empty(settings).put(UnconfirmedTransaction(a, None))
+    val aWeightBefore = poolWithA.pool.transactionsRegistry(a.id).weight
+
+    val sharedBoxId = a.outputs(0).id
+    val child = ErgoTransaction(
+      IndexedSeq(new org.ergoplatform.Input(sharedBoxId, emptyProverResult)),
+      IndexedSeq(DataInput(sharedBoxId)),
+      outputCandidates(1, 2500000L)
+    )
+    val poolWithChild = poolWithA.put(UnconfirmedTransaction(child, None))
+    val childWeight = poolWithChild.pool.transactionsRegistry(child.id).weight
+
+    childWeight should be > 0L
+    poolWithChild.pool.transactionsRegistry(a.id).weight shouldBe aWeightBefore + childWeight
   }
 }

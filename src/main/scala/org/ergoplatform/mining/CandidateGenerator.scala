@@ -1069,7 +1069,19 @@ object CandidateGenerator extends ScorexLogging {
             ): (Seq[ErgoTransaction], Seq[ModifierId]) = {
       // transactions from mempool and fee txs from the previous step
       val currentCosted = acc ++ lastFeeTx
-      def current: Seq[ErgoTransaction] = currentCosted.map(_._1)
+      val current: Seq[ErgoTransaction] = currentCosted.map(_._1)
+
+      // An ID does not commit to the proofs. Keep trying later witnesses in order.
+      // At a limit, the current transaction and the remaining tail are undecided.
+      def finish(): (Seq[ErgoTransaction], Seq[ModifierId]) = {
+        if (invalidTxs.isEmpty) current -> invalidTxs
+        else {
+          val rejected = mutable.LinkedHashSet.empty[ModifierId] ++ invalidTxs
+          current.foreach(tx => rejected -= tx.id)
+          mempoolTxs.iterator.takeWhile(_ => rejected.nonEmpty).foreach(tx => rejected -= tx.id)
+          current -> rejected.toVector
+        }
+      }
 
       val stateWithTxs = us.withTransactions(current)
 
@@ -1105,14 +1117,14 @@ object CandidateGenerator extends ScorexLogging {
                         } else {
                           log.debug(s"Finishing block assembly on limits overflow, " +
                                     s"cost is ${currentCosted.map(_._2).sum}, cost limit: $maxBlockCost")
-                          current -> invalidTxs
+                          finish()
                         }
                       case Failure(e) =>
                         log.warn(
                           s"Fee collecting tx is invalid, not including it, " +
                             s"details: ${e.getMessage} from ${stateWithTxs.stateContext}"
                         )
-                        current -> invalidTxs
+                        finish()
                     }
                   case None =>
                     log.info(s"No fee proposition found in txs ${newTxs.map(_._1.id)} ")
@@ -1120,7 +1132,7 @@ object CandidateGenerator extends ScorexLogging {
                     if (correctLimits(blockTxs, maxBlockCost, maxBlockSize)) {
                       loop(mempoolTxs.tail, blockTxs, lastFeeTx, invalidTxs)
                     } else {
-                      current -> invalidTxs
+                      finish()
                     }
                 }
               case Failure(e) =>
@@ -1129,7 +1141,7 @@ object CandidateGenerator extends ScorexLogging {
             }
           }
         case None => // mempool is empty
-          current -> invalidTxs
+          finish()
       }
     }
 

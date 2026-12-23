@@ -1,15 +1,18 @@
 package org.ergoplatform.mining
 
-import org.ergoplatform.ErgoTreePredef
+import org.ergoplatform.{ErgoBox, ErgoBoxCandidate, ErgoTreePredef, Input}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils._
-import org.ergoplatform.nodeView.state.ErgoStateContext
+import org.ergoplatform.nodeView.state.{BoxHolder, ErgoStateContext}
+import org.ergoplatform.settings.Constants.TrueTree
 import org.ergoplatform.settings.MonetarySettings
 import org.ergoplatform.utils.{BoxUtils, ErgoCorePropertyTest, RandomWrapper}
 import org.ergoplatform.wallet.interpreter.ErgoInterpreter
 import org.scalacheck.Gen
+import scorex.crypto.hash.Blake2b256
 import scorex.util.{ModifierId, bytesToId}
-import sigma.data.ProveDlog
+import sigma.Colls
+import sigma.data.{Digest32Coll, ProveDlog}
 
 import scala.concurrent.duration._
 
@@ -379,6 +382,47 @@ class CandidateGeneratorPropSpec extends ErgoCorePropertyTest {
 
     invalid shouldBe empty
     collected should contain theSameElementsAs zeroFeeTxs
+  }
+
+  property("candidate assembly goes on when tokens of fee boxes do not fit into one box") {
+    // 100 tokens with amounts of 9 bytes: 50 of them fit into a box, all of them do not
+    val tokens = (1 to 100).map(i => (Digest32Coll @@ Colls.fromArray(Blake2b256(s"token $i"))) -> (1L << 58))
+    val (tokens1, tokens2) = tokens.splitAt(50)
+    def box(index: Short, boxTokens: Seq[(ErgoBox.TokenId, Long)]): ErgoBox =
+      new ErgoBox(1000000000L, TrueTree, Colls.fromItems(boxTokens: _*), Map.empty, bytesToId(Blake2b256("tx")), index, 0)
+    def spend(boxes: ErgoBox*)(outs: ErgoBoxCandidate*): ErgoTransaction =
+      ErgoTransaction(boxes.map(b => Input(b.id, emptyProverResult)).toIndexedSeq, outs.toIndexedSeq)
+
+    val inputs = Seq(box(0, tokens1), box(1, tokens2), box(2, Seq.empty))
+    val us     = createUtxoState(BoxHolder(inputs), parameters)
+    val height = us.stateContext.currentHeight
+    def feeBox(b: ErgoBox): ErgoBoxCandidate = new ErgoBoxCandidate(b.value, feeProp, height, b.additionalTokens)
+    val txWithTokensInFees = spend(inputs(0), inputs(1))(feeBox(inputs(0)), feeBox(inputs(1)))
+    val independentTx      = spend(inputs(2))(feeBox(inputs(2)))
+
+    val upcomingContext = us.stateContext.upcoming(
+      defaultMinerPkPoint,
+      defaultTimestamp,
+      defaultNBits,
+      defaultVotes,
+      emptyVSUpdate,
+      defaultVersion
+    )
+
+    val (collected, invalid) = CandidateGenerator.collectTxs(
+      defaultMinerPk,
+      parameters.maxBlockCost,
+      parameters.maxBlockSize,
+      us,
+      upcomingContext,
+      Seq(txWithTokensInFees, independentTx)
+    )
+
+    invalid shouldBe empty
+    collected.dropRight(1) shouldBe Seq(txWithTokensInFees, independentTx)
+    val feeTx = collected.last
+    feeTx.outputs.map(_.value) shouldBe Seq(inputs.map(_.value).sum)
+    us.applyModifier(validFullBlock(None, us, collected), None)(_ => ()) shouldBe 'success
   }
 
   property("excludeAppliedTxs filters transactions of the applied best block only") {

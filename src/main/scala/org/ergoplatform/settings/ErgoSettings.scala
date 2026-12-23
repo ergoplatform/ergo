@@ -1,6 +1,6 @@
 package org.ergoplatform.settings
 
-import org.ergoplatform.mining.groupElemFromBytes
+import org.ergoplatform.mining.{PublicKeyLength, groupElemFromBytes}
 import org.ergoplatform.{ErgoAddressEncoder, P2PKAddress}
 import scorex.util.encode.Base16
 import sigma.data.ProveDlog
@@ -21,12 +21,12 @@ case class ErgoSettings(directory: String,
   val miningRewardDelay: Int = chainSettings.monetary.minerRewardDelay
 
   val miningPubKey: Option[ProveDlog] = nodeSettings.miningPubKeyHex
-    .flatMap { str =>
-      val keyBytes = Base16.decode(str)
-        .getOrElse(throw new Error(s"Failed to parse `miningPubKeyHex = ${nodeSettings.miningPubKeyHex}`"))
-      Try(ProveDlog(groupElemFromBytes(keyBytes)))
+    .map { str =>
+      Base16.decode(str)
+        .filter(_.length == PublicKeyLength)
+        .flatMap(keyBytes => Try(ProveDlog(groupElemFromBytes(keyBytes))))
         .orElse(addressEncoder.fromString(str).collect { case p2pk: P2PKAddress => p2pk.pubkey })
-        .toOption
+        .getOrElse(throw new Error(s"Failed to parse `miningPubKeyHex = ${nodeSettings.miningPubKeyHex}`"))
     }
 
   /**

@@ -1,9 +1,14 @@
 package org.ergoplatform.settings
 
 import com.typesafe.config.{ConfigFactory, ConfigValueFactory}
+import org.ergoplatform.{P2PKAddress, Pay2SAddress}
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.SortingOption
 import org.ergoplatform.nodeView.state.StateType
+import org.ergoplatform.settings.Constants.TrueTree
 import org.ergoplatform.utils.ErgoCorePropertyTest
+import scorex.util.encode.Base16
+import sigma.data.ProveDlog
+import sigmastate.crypto.DLogProtocol.DLogProverInput
 
 import java.net.{InetSocketAddress, URI}
 import java.nio.charset.StandardCharsets
@@ -489,6 +494,25 @@ class ErgoSettingsSpecification extends ErgoCorePropertyTest {
       Files.walk(tempRoot)
         .sorted(java.util.Comparator.reverseOrder())
         .forEach(p => { p.toFile.delete(); () })
+    }
+  }
+
+  property("miningPubKeyHex accepts a public key or a P2PK address, any other value is an error") {
+    def miningPubKey(value: String): Option[ProveDlog] =
+      initSettings.copy(nodeSettings = initSettings.nodeSettings.copy(miningPubKeyHex = Some(value))).miningPubKey
+
+    val pubKey = DLogProverInput.random().publicImage
+    val pubKeyHex = Base16.encode(pubKey.pkBytes)
+    val encoder = initSettings.addressEncoder
+
+    miningPubKey(pubKeyHex) shouldBe Some(pubKey)
+    miningPubKey(encoder.toString(P2PKAddress(pubKey)(encoder))) shouldBe Some(pubKey)
+
+    val p2sAddress = encoder.toString(Pay2SAddress(TrueTree)(encoder))
+    Seq("", "not a key", p2sAddress, pubKeyHex.dropRight(2), pubKeyHex + "00", "05" + pubKeyHex.drop(2)).foreach { value =>
+      withClue(s"miningPubKeyHex = $value: ") {
+        an[Error] should be thrownBy miningPubKey(value)
+      }
     }
   }
 

@@ -284,6 +284,24 @@ class WalletScanLogicSpec extends ErgoCorePropertyTest with DBSpec with WalletTe
     boxes.head.scans shouldBe Set(scanId, Constants.PaymentsScanId)
   }
 
+  property("scan with forced flag is sharing a box when the scripts filter has a false positive") {
+    val outs = IndexedSeq(new ErgoBoxCandidate(1000, TrueTree, creationHeight = 1))
+    val tx = new ErgoTransaction(fakeInputs, IndexedSeq.empty, outs)
+
+    // the script is not a wallet script, but the filter reports it as one
+    val cache = WalletCache(pubkeys, s)
+    cache.scriptsFilter.put(TrueTree.bytes)
+
+    def scansFor(interaction: ScanWalletInteraction.Value): Seq[Set[ScanId]] = {
+      val scan = ScanRequest("Payment scan", scanningPredicate, Some(interaction), Some(false)).toScan(scanId).get
+      extractWalletOutputs(tx, Some(1), WalletVars(None, Seq(scan), Some(cache))(s), None).map(_.scans)
+    }
+
+    scansFor(ScanWalletInteraction.Forced) shouldBe Seq(Set(scanId, Constants.PaymentsScanId))
+    scansFor(ScanWalletInteraction.Shared) shouldBe Seq(Set(scanId))
+    scansFor(ScanWalletInteraction.Off) shouldBe Seq(Set(scanId))
+  }
+
   property("persisted Long equality scan classifies future outputs after reopen") {
     val directory = createTempDir
     val options = new Options().createIfMissing(true)

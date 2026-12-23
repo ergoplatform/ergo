@@ -1,6 +1,6 @@
 package scorex.db
 
-import org.rocksdb.{WriteBatch, WriteOptions}
+import org.rocksdb.{ReadOptions, WriteBatch, WriteOptions}
 import scorex.db.RocksDBFactory.RegisteredDB
 import scorex.util.ScorexLogging
 import spire.syntax.all.cfor
@@ -70,6 +70,40 @@ class RocksDBKVStore(protected val db: RegisteredDB) extends KVStoreReader with 
     */
   def remove(keys: Array[K]): Try[Unit] = {
     update(emptyArrayOfByteArray, emptyArrayOfByteArray, keys)
+  }
+
+  /**
+    * Iterate keys in ascending order starting from `first` (inclusive), collecting up to
+    * `limit` key-value pairs whose keys satisfy `keyFilter`. Iteration stops early when
+    * `continueScan` no longer holds for the current key.
+    */
+  def scanFrom(first: K, limit: Int, keyFilter: K => Boolean, continueScan: K => Boolean): Array[(K, V)] = {
+    val ro = new ReadOptions()
+    ro.setSnapshot(db.getSnapshot)
+    val i = db.iterator(ro)
+    val res = scala.collection.mutable.ArrayBuffer.empty[(K, V)]
+    try {
+      i.seek(first)
+      var n = 0
+      var proceed = true
+      while (proceed && n < limit && i.isValid) {
+        val key = i.key()
+        if (continueScan(key)) {
+          if (keyFilter(key)) {
+            res += ((key, i.value()))
+            n += 1
+          }
+          i.next()
+        } else {
+          proceed = false
+        }
+      }
+    } finally {
+      i.close()
+      db.releaseSnapshot(ro.snapshot())
+      ro.close()
+    }
+    res.toArray
   }
 
 }

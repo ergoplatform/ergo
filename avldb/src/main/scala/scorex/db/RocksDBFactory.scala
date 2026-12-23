@@ -43,13 +43,27 @@ object RocksDBFactory extends ScorexLogging {
     def write(options: WriteOptions, batch: WriteBatch): Unit = impl.write(options, batch)
     def getSnapshot: Snapshot = impl.getSnapshot
     def releaseSnapshot(snapshot: Snapshot): Unit = impl.releaseSnapshot(snapshot)
+    // Guarded by the registry lock, shared with open for this path.
+    private var closeAttempted = false
+
+    /**
+      * Forwards close at most once and unlinks only its own registry entry after that attempt.
+      * A failed close is rethrown and still unlinks the entry.
+      * An open database is reused until its close attempt completes.
+      */
     def close(): Unit = {
       lock.writeLock().lock()
       try {
-        map.remove(path)
-        if(System.getProperty("env") != "test") impl.syncWal()
-        impl.close()
-        open.set(false)
+        if (!closeAttempted) {
+          closeAttempted = true
+          try {
+            if (System.getProperty("env") != "test") impl.syncWal()
+            impl.close()
+          } finally {
+            open.set(false)
+            if (map.get(path).exists(_ eq this)) map.remove(path)
+          }
+        }
       } finally {
         lock.writeLock().unlock()
       }

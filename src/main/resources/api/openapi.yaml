@@ -32,6 +32,67 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ApiError'
+    NipopowV2File:
+      description: The file. It must not be compressed or decompressed on the way.
+      headers:
+        ETag:
+          description: SHA-256 of the file in lowercase hexadecimal, between double quotes
+          schema:
+            type: string
+        Cache-Control:
+          schema:
+            type: string
+            example: "public, no-cache, no-transform"
+      content:
+        application/octet-stream:
+          schema:
+            type: string
+            format: binary
+    NipopowV2NotModified:
+      description: The file named in If-None-Match is still the current one
+    NipopowV2BadRequest:
+      description: Unknown, repeated, empty or invalid query parameter
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NipopowV2NotFound:
+      description: The node does not have this file, or not for this height
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NipopowV2Unavailable:
+      description: No valid files, node not ready, or snapshot not on the best chain of the node
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+  parameters:
+    NipopowV2Encoding:
+      in: query
+      name: encoding
+      description: With gzip the body is a gzip file. This is not HTTP compression.
+      schema:
+        type: string
+        default: gzip
+        enum:
+          - gzip
+          - raw
+    NipopowV2Tip:
+      in: query
+      name: tip
+      description: Height of the snapshot that the client wants
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+    NipopowV2IfNoneMatch:
+      in: header
+      name: If-None-Match
+      description: ETag of the copy that the client has
+      schema:
+        type: string
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
@@ -1681,22 +1742,6 @@ components:
                 description: Side of the hash, 0 for left and 1 for right
                 type: integer
 
-    NipopowV2ArtifactInfo:
-      type: object
-      required:
-        - bytes
-        - sha256
-      properties:
-        bytes:
-          type: integer
-          format: int64
-          minimum: 1
-          description: Exact artifact size in bytes
-        sha256:
-          type: string
-          pattern: "^[0-9a-f]{64}$"
-          description: Lowercase 64-character SHA-256 hex digest of the served artifact bytes
-
     NipopowV2Info:
       type: object
       required:
@@ -1717,63 +1762,48 @@ components:
           example: "v2.1"
         profile:
           type: string
-          enum:
-            - V2Production128
           example: "V2Production128"
         snapshotTipHeight:
           type: integer
           format: int32
-          minimum: 1
         snapshotTipId:
           $ref: '#/components/schemas/ModifierId'
         bootstrapHeight:
           type: integer
           format: int32
-          minimum: 0
         queryMatureHeight:
           type: integer
           format: int32
-          minimum: 1
         statementSha256:
           type: string
-          pattern: "^[0-9a-f]{64}$"
         ziskRootVk:
           type: array
-          description: Four unsigned 64-bit ZisK root VK limbs encoded as decimal strings (informational metadata; clients MUST pin their own VK)
-          minItems: 4
-          maxItems: 4
+          description: Key of the ZisK proof, four unsigned 64-bit integers in decimal. A client uses its own copy.
           items:
             type: string
-            pattern: "^(0|[1-9][0-9]*)$"
         availableBackends:
           type: array
-          minItems: 1
-          uniqueItems: true
           items:
             type: string
-            enum:
-              - DualZiskV14OpenVmV21
-              - ZiskStirV14
+          example: ["DualZiskV14OpenVmV21", "ZiskStirV14"]
         artifacts:
           type: object
-          properties:
-            dualCertGz:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
-            dualCertRaw:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
-            ziskStirCertGz:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
-            ziskStirCertRaw:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
-            tailGz:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
-            tailRaw:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
-            ziskL1Archive:
-              $ref: '#/components/schemas/NipopowV2ArtifactInfo'
+          description: Size and SHA-256 of each file, by name, for example ziskStirCertGz and tailGz
+          additionalProperties:
+            type: object
+            required:
+              - bytes
+              - sha256
+            properties:
+              bytes:
+                type: integer
+                format: int64
+              sha256:
+                type: string
         nodeFullHeight:
           type: integer
           format: int32
+          description: Height of the last full block of the node
 
     NipopowProof:
       type: object
@@ -3377,277 +3407,96 @@ paths:
 
   /nipopow/v2/info:
     get:
-      summary: Get EIP-0054 NiPoPoW V2 static snapshot metadata (opt-in; unmounted when ergo.node.nipopowV2.serve = false)
+      summary: Describe the NiPoPoW V2 files of this node (EIP-0054)
+      description: The routes under /nipopow/v2 exist if ergo.node.nipopowV2.serve is true. They also accept HEAD.
       operationId: getNipopowV2Info
       tags:
         - nipopow
       responses:
         '200':
-          description: EIP-0054 NiPoPoW V2 snapshot metadata
-          headers:
-            Cache-Control:
-              schema:
-                type: string
-                example: "public, max-age=30"
+          description: The snapshot and its files
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/NipopowV2Info'
+        '400':
+          $ref: '#/components/responses/NipopowV2BadRequest'
         '503':
-          description: Bundle missing, invalid, or snapshotTipId not aligned with this node's canonical chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2Unavailable'
 
   /nipopow/v2/certificate:
     get:
-      summary: Download EIP-0054 NiPoPoW V2 V2Certificate binary artifact (opt-in; unmounted when ergo.node.nipopowV2.serve = false)
+      summary: Download a NiPoPoW V2 certificate (EIP-0054)
       operationId: getNipopowV2Certificate
       tags:
         - nipopow
       parameters:
         - in: query
           name: backend
-          required: false
-          description: Certificate backend (`zisk-stir` or `dual`)
+          description: Proof system
           schema:
             type: string
             default: zisk-stir
             enum:
               - zisk-stir
               - dual
-        - in: query
-          name: encoding
-          required: false
-          description: Transport encoding (`gzip` or `raw`)
-          schema:
-            type: string
-            default: gzip
-            enum:
-              - gzip
-              - raw
-        - in: query
-          name: tip
-          required: false
-          description: Optional snapshot tip height pinning immutable cache responses
-          schema:
-            type: integer
-            format: int32
-            minimum: 1
-        - in: header
-          name: If-None-Match
-          required: false
-          description: Optional quoted SHA-256 ETag for conditional 304 responses
-          schema:
-            type: string
+        - $ref: '#/components/parameters/NipopowV2Encoding'
+        - $ref: '#/components/parameters/NipopowV2Tip'
+        - $ref: '#/components/parameters/NipopowV2IfNoneMatch'
       responses:
         '200':
-          description: Binary V2Certificate stream (`application/octet-stream`)
-          headers:
-            ETag:
-              schema:
-                type: string
-            Cache-Control:
-              schema:
-                type: string
-                example: "public, max-age=31536000, immutable"
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
+          $ref: '#/components/responses/NipopowV2File'
         '304':
-          description: Not Modified (matching ETag)
-          headers:
-            ETag:
-              schema:
-                type: string
-            Cache-Control:
-              schema:
-                type: string
+          $ref: '#/components/responses/NipopowV2NotModified'
         '400':
-          description: Invalid query parameter
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2BadRequest'
         '404':
-          description: Requested backend/encoding/tip artifact not available
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2NotFound'
         '503':
-          description: Bundle unavailable or unaligned with canonical chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2Unavailable'
 
   /nipopow/v2/tail:
     get:
-      summary: Download EIP-0054 exact-tail `.u32le` header stream (opt-in; unmounted when ergo.node.nipopowV2.serve = false)
+      summary: Download the headers after the bootstrap header of the certificate (EIP-0054)
       operationId: getNipopowV2Tail
       tags:
         - nipopow
       parameters:
-        - in: query
-          name: encoding
-          required: false
-          description: Transport encoding (`gzip` or `raw`)
-          schema:
-            type: string
-            default: gzip
-            enum:
-              - gzip
-              - raw
-        - in: query
-          name: tip
-          required: false
-          description: Optional snapshot tip height pinning immutable cache responses
-          schema:
-            type: integer
-            format: int32
-            minimum: 1
-        - in: header
-          name: If-None-Match
-          required: false
-          description: Optional quoted SHA-256 ETag for conditional 304 responses
-          schema:
-            type: string
+        - $ref: '#/components/parameters/NipopowV2Encoding'
+        - $ref: '#/components/parameters/NipopowV2Tip'
+        - $ref: '#/components/parameters/NipopowV2IfNoneMatch'
       responses:
         '200':
-          description: Binary length-prefixed `.u32le` tail header stream (`application/octet-stream`)
-          headers:
-            ETag:
-              schema:
-                type: string
-            Cache-Control:
-              schema:
-                type: string
-                example: "public, max-age=31536000, immutable"
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
+          $ref: '#/components/responses/NipopowV2File'
         '304':
-          description: Not Modified (matching ETag)
-          headers:
-            ETag:
-              schema:
-                type: string
-            Cache-Control:
-              schema:
-                type: string
+          $ref: '#/components/responses/NipopowV2NotModified'
         '400':
-          description: Invalid query parameter
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2BadRequest'
         '404':
-          description: Requested encoding/tip artifact not available
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2NotFound'
         '503':
-          description: Bundle unavailable or unaligned with canonical chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2Unavailable'
 
   /nipopow/v2/l1-archive:
     get:
-      summary: Download optional EIP-0054 ZisK Level-1 prefix proof archive (opt-in; unmounted when ergo.node.nipopowV2.serve = false)
+      summary: Download the proofs that a newer certificate can reuse (EIP-0054)
       operationId: getNipopowV2L1Archive
       tags:
         - nipopow
       parameters:
-        - in: query
-          name: tip
-          required: false
-          description: Optional snapshot tip height pinning immutable cache responses
-          schema:
-            type: integer
-            format: int32
-            minimum: 1
-        - in: header
-          name: If-None-Match
-          required: false
-          description: Optional quoted SHA-256 ETag for conditional 304 responses
-          schema:
-            type: string
+        - $ref: '#/components/parameters/NipopowV2Tip'
+        - $ref: '#/components/parameters/NipopowV2IfNoneMatch'
       responses:
         '200':
-          description: Gzip-compressed tar archive of ZisK Level-1 proofs (`application/octet-stream`)
-          headers:
-            ETag:
-              schema:
-                type: string
-            Cache-Control:
-              schema:
-                type: string
-                example: "public, max-age=31536000, immutable"
-          content:
-            application/octet-stream:
-              schema:
-                type: string
-                format: binary
+          $ref: '#/components/responses/NipopowV2File'
         '304':
-          description: Not Modified (matching ETag)
-          headers:
-            ETag:
-              schema:
-                type: string
-            Cache-Control:
-              schema:
-                type: string
+          $ref: '#/components/responses/NipopowV2NotModified'
         '400':
-          description: Invalid query parameter
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2BadRequest'
         '404':
-          description: Optional L1 archive not served or tip mismatch
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2NotFound'
         '503':
-          description: Bundle unavailable or unaligned with canonical chain
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
-        default:
-          description: Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ApiError'
+          $ref: '#/components/responses/NipopowV2Unavailable'
 
   /info:
     get:

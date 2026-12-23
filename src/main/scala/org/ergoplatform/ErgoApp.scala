@@ -184,8 +184,6 @@ class ErgoApp(args: Args) extends ScorexLogging {
 
   private val nipopowV2RouteOpt: Option[ApiRoute] =
     if (ergoSettings.nodeSettings.nipopowV2Settings.serve) {
-      val dir = ergoSettings.nodeSettings.nipopowV2Settings.resolvedBundleDir(ergoSettings.directory)
-      log.info(s"EIP-0054 NiPoPoW V2 static transport enabled (bundleDir = $dir)")
       Some(NipopowV2ApiRoute(readersHolderRef, ergoSettings))
     } else {
       None

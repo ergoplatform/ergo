@@ -1,253 +1,106 @@
 package org.ergoplatform.http.api
 
-import java.nio.charset.StandardCharsets
-import java.util.Locale
-
-import akka.actor.{ActorContext, ActorRef, ActorRefFactory, ActorSystem}
+import akka.actor.{ActorRef, ActorRefFactory}
 import akka.http.scaladsl.model.headers.{EntityTag, RawHeader}
-import akka.http.scaladsl.model.{ContentTypes, HttpEntity, HttpMethods}
-import akka.http.scaladsl.server.Route
+import akka.http.scaladsl.model.{ContentTypes, HttpEntity, HttpResponse}
+import akka.http.scaladsl.server.{Directive1, Route, StandardRoute}
 import akka.pattern.ask
-import akka.stream.scaladsl.{FileIO, Source}
+import akka.stream.scaladsl.FileIO
+import io.circe.Json
+import io.circe.syntax._
 import org.ergoplatform.http.api.ApiError.{BadRequest, NotExists, ServiceUnavailable}
 import org.ergoplatform.nodeView.ErgoReadersHolder.GetDataFromHistory
 import org.ergoplatform.nodeView.history.ErgoHistoryReader
 import org.ergoplatform.settings.{ErgoSettings, RESTApiSettings}
 import scorex.core.api.http.ApiResponse
 
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{Future, blocking}
 import scala.util.{Failure, Success, Try}
 
 /**
-  * Opt-in read-only EIP-0054 REST routes serving static pre-verified NiPoPoW V2 certificates,
-  * exact continuation tails, and optional Level-1 prefix proof archives under
-  * `/nipopow/v2/{info,certificate,tail,l1-archive}`.
-  *
-  * Mounted ONLY when `ergo.node.nipopowV2.serve = true`. Every request validates bundle freshness
-  * asynchronously on Akka's blocking I/O dispatcher (single-flight coalesced, zero blocking on the
-  * default dispatcher) and enforces EIP-0054 §4.5 canonical-chain alignment against
-  * `ErgoHistoryReader.bestHeaderIdAtHeight(snapshotTipHeight)` fail-closed before serving.
+  * Read-only routes of EIP-0054, which serve NiPoPoW V2 certificates and the headers after them as static files.
+  * Mounted only if `ergo.node.nipopowV2.serve` is true.
   */
-final case class NipopowV2ApiRoute(
-  readersHolder: ActorRef,
-  ergoSettings: ErgoSettings,
-  freshnessCheckIntervalMs: Long = NipopowV2BundleStore.DefaultFreshnessCheckIntervalMs,
-  negativeCacheTtlMs: Long = NipopowV2BundleStore.DefaultNegativeCacheTtlMs
-)(implicit val context: ActorRefFactory) extends ErgoBaseApiRoute {
+case class NipopowV2ApiRoute(readersHolder: ActorRef, ergoSettings: ErgoSettings)
+                            (implicit val context: ActorRefFactory) extends ErgoBaseApiRoute {
 
   override val settings: RESTApiSettings = ergoSettings.scorexSettings.restApi
 
-  private val blockingEc: ExecutionContext = context match {
-    case sys: ActorSystem =>
-      Try(sys.dispatchers.lookup("akka.actor.default-blocking-io-dispatcher")).getOrElse(ec)
-    case ctx: ActorContext =>
-      Try(ctx.system.dispatchers.lookup("akka.actor.default-blocking-io-dispatcher")).getOrElse(ec)
-    case _ =>
-      ec
+  private val store =
+    new NipopowV2BundleStore(ergoSettings.nodeSettings.nipopowV2Settings.directory(ergoSettings.directory))
+
+  // Query parameters and their allowed values, needed when `route` is initialized
+  private val backend = "backend" -> Set("zisk-stir", "dual")
+  private val encoding = "encoding" -> Set("gzip", "raw")
+  private val tip = "tip" -> ((s: String) => Try(s.toInt).toOption.exists(height => height > 0 && height.toString == s))
+
+  // Each route has one content type. An `Accept` header that does not include it would otherwise give 500.
+  override val route: Route = (pathPrefix("nipopow" / "v2") & (get | head) &
+    mapRequest(_.removeHeader("Accept")) & mapResponse(addHeaders)) {
+    infoR ~ certificateR ~ tailR ~ l1ArchiveR
   }
 
-  private val store = new NipopowV2BundleStore(
-    bundleDir = ergoSettings.nodeSettings.nipopowV2Settings.resolvedBundleDir(ergoSettings.directory),
-    blockingEc = blockingEc,
-    freshnessCheckIntervalMs = freshnessCheckIntervalMs,
-    negativeCacheTtlMs = negativeCacheTtlMs
-  )
-
-  private val exposeCorsHeaders =
-    RawHeader("Access-Control-Expose-Headers", "ETag, Content-Length, Cache-Control")
-
-  override val route: Route = pathPrefix("nipopow" / "v2") {
-    respondWithHeader(exposeCorsHeaders) {
-      getInfoR ~
-        getCertificateR ~
-        getTailR ~
-        getL1ArchiveR
+  private def infoR: Route = (path("info") & query()) { _ =>
+    withBundle { (bundle, history) =>
+      ApiResponse(bundle.info.deepMerge(Json.obj("nodeFullHeight" -> history.fullBlockHeight.asJson)))
     }
   }
 
-  private def getHistory: Future[ErgoHistoryReader] =
-    (readersHolder ? GetDataFromHistory[ErgoHistoryReader](r => r)).mapTo[ErgoHistoryReader]
+  private def certificateR: Route = (path("certificate") & query(backend, encoding, tip)) { params =>
+    serveFile(params, (if (params.get("backend").contains("dual")) "dualCert" else "ziskStirCert") + suffix(params))
+  }
 
-  /**
-    * Load the validated local bundle asynchronously on `blockingEc` AND verify EIP-0054 §4.5
-    * canonical chain alignment: `history.bestHeaderIdAtHeight(bundle.snapshotTipHeight)` must
-    * equal `bundle.snapshotTipId`. Fails closed with sanitized HTTP 503 on any error or timeout.
-    */
-  private def withCanonicalBundle(
-    f: (ValidatedNipopowV2Bundle, ErgoHistoryReader) => Route
-  ): Route = {
-    onComplete(store.loadValidatedAsync()) {
-      case Failure(_) =>
-        ServiceUnavailable(NipopowV2BundleStore.SanitizedUnavailableMessage)
-      case Success(Left(sanitizedErr)) =>
-        ServiceUnavailable(sanitizedErr)
-      case Success(Right(bundle)) =>
-        onComplete(getHistory) {
-          case Failure(_) =>
-            ServiceUnavailable("Node history is not ready yet")
-          case Success(history) =>
-            history.bestHeaderIdAtHeight(bundle.snapshotTipHeight) match {
-              case Some(canonicalId)
-                  if canonicalId.toLowerCase(Locale.ROOT) == bundle.snapshotTipId =>
-                f(bundle, history)
-              case Some(_) =>
-                ServiceUnavailable(
-                  s"NiPoPoW V2 snapshot tip ${bundle.snapshotTipHeight} does not match this node's canonical header chain"
-                )
-              case None =>
-                ServiceUnavailable(
-                  s"NiPoPoW V2 snapshot tip height ${bundle.snapshotTipHeight} is not yet in this node's canonical header chain " +
-                  s"(current headersHeight=${history.headersHeight})"
-                )
-            }
+  private def tailR: Route = (path("tail") & query(encoding, tip)) { params =>
+    serveFile(params, "tail" + suffix(params))
+  }
+
+  private def l1ArchiveR: Route = (path("l1-archive") & query(tip)) { params =>
+    serveFile(params, "ziskL1Archive")
+  }
+
+  private def suffix(params: Map[String, String]): String = if (params.get("encoding").contains("raw")) "Raw" else "Gz"
+
+  private def serveFile(params: Map[String, String], artifact: String): Route = withBundle { (bundle, _) =>
+    bundle.files.get(artifact) match {
+      case Some(file) if params.get("tip").forall(_.toInt == bundle.tipHeight) =>
+        conditional(EntityTag(file.sha256)) {
+          complete(HttpEntity(ContentTypes.`application/octet-stream`, file.bytes, FileIO.fromPath(file.path)))
         }
-    }
-  }
-
-  private def parseOptionalTip(tipParam: Option[String]): Either[String, Option[Int]] =
-    tipParam match {
-      case None => Right(None)
-      case Some(raw) =>
-        Try(raw.trim.toInt).toEither
-          .left.map(_ => s"Invalid tip height '$raw': expected positive integer")
-          .flatMap { h =>
-            if (h > 0) Right(Some(h))
-            else Left(s"Invalid tip height '$raw': expected positive integer")
-          }
-    }
-
-  private def serveArtifact(
-    bundle: ValidatedNipopowV2Bundle,
-    tipOpt: Option[Int],
-    artifactOpt: Option[ValidatedNipopowV2Artifact],
-    missingMessage: String
-  ): Route = {
-    tipOpt match {
-      case Some(requestedTip) if requestedTip != bundle.snapshotTipHeight =>
-        NotExists(
-          s"Requested snapshot tip $requestedTip is not cached (serving snapshotTipHeight=${bundle.snapshotTipHeight})"
-        )
       case _ =>
-        artifactOpt match {
-          case None =>
-            NotExists(missingMessage)
-          case Some(artifact) =>
-            val cacheControl =
-              if (tipOpt.isDefined) "public, max-age=31536000, immutable"
-              else "public, max-age=60"
-            respondWithHeader(RawHeader("Cache-Control", cacheControl)) {
-              conditional(EntityTag(artifact.sha256)) {
-                extractMethod { method =>
-                  val entity =
-                    if (method == HttpMethods.HEAD) {
-                      HttpEntity.Default(ContentTypes.`application/octet-stream`, artifact.bytes, Source.empty)
-                    } else {
-                      HttpEntity.Default(
-                        ContentTypes.`application/octet-stream`,
-                        artifact.bytes,
-                        FileIO.fromPath(artifact.path)
-                      )
-                    }
-                  complete(entity)
-                }
-              }
-            }
-        }
+        NotExists(s"This node has ${bundle.files.keys.toSeq.sorted.mkString(", ")} for height ${bundle.tipHeight}")
+    }
+  }
+
+  /** Calls `serve` if the snapshot is on the best chain of this node. Otherwise the answer is 503. */
+  private def withBundle(serve: (NipopowV2Bundle, ErgoHistoryReader) => Route): Route = {
+    val history = (readersHolder ? GetDataFromHistory[ErgoHistoryReader](r => r)).mapTo[ErgoHistoryReader]
+    onComplete(Future(blocking(store.current())).zip(history)) {
+      case Success((Some(bundle), reader)) =>
+        if (reader.bestHeaderIdAtHeight(bundle.tipHeight).contains(bundle.tipId)) serve(bundle, reader)
+        else ServiceUnavailable(s"The snapshot of height ${bundle.tipHeight} is not on the best chain of this node")
+      case Success((None, _)) => ServiceUnavailable("No valid NiPoPoW V2 bundle, see the log of the node")
+      case Failure(_)         => ServiceUnavailable("The node is not ready")
     }
   }
 
   /**
-    * EIP-0054 §4.1: `GET|HEAD /nipopow/v2/info`
+    * The query parameters, or 400 if one is unknown, repeated or empty, or has a value that is not allowed. The
+    * `parameters` directive ignores unknown and repeated ones, and could select another file than the client wanted.
     */
-  def getInfoR: Route = (path("info") & pathEndOrSingleSlash & (get | head)) {
-    withCanonicalBundle { (bundle, history) =>
-      respondWithHeader(RawHeader("Cache-Control", "public, max-age=30")) {
-        extractMethod { method =>
-          val json = bundle.toInfoJson(history.fullBlockHeight)
-          if (method == HttpMethods.HEAD) {
-            val len = json.spaces2.getBytes(StandardCharsets.UTF_8).length.toLong
-            complete(HttpEntity.Default(ContentTypes.`application/json`, len, Source.empty))
-          } else {
-            ApiResponse(json)
-          }
-        }
-      }
+  private def query(allowed: (String, String => Boolean)*): Directive1[Map[String, String]] =
+    extractUri.flatMap { uri =>
+      val fields = uri.rawQueryString.fold(0)(_.split("&", -1).length)
+      val params = Try(uri.query().toMap).getOrElse(Map.empty[String, String])
+      val valid = params.forall { case (name, value) => allowed.toMap.get(name).exists(_(value)) }
+      if (valid && params.size == fields) provide(params)
+      else StandardRoute(BadRequest("Unknown, repeated or invalid query parameter"))
     }
+
+  /** A renewed bundle can have other bytes for the same height, so a cache must ask before it reuses a file. */
+  private def addHeaders(response: HttpResponse): HttpResponse = {
+    val caching = if (response.status.isFailure) "no-store" else "public, no-cache, no-transform"
+    response
+      .addHeader(RawHeader("Cache-Control", caching))
+      .addHeader(RawHeader("Access-Control-Expose-Headers", "ETag, Content-Encoding, Content-Length, Cache-Control"))
   }
-
-  /**
-    * EIP-0054 §4.2: `GET|HEAD /nipopow/v2/certificate?backend=zisk-stir|dual&encoding=gzip|raw[&tip=<height>]`
-    */
-  def getCertificateR: Route =
-    (path("certificate") & pathEndOrSingleSlash & (get | head) &
-      parameters("backend".?, "encoding".?, "tip".?)) {
-      (backendOpt, encodingOpt, tipParam) =>
-        val backendRaw = backendOpt.getOrElse("zisk-stir")
-        val encodingRaw = encodingOpt.getOrElse("gzip")
-        val backend = backendRaw.trim.toLowerCase(Locale.ROOT)
-        val encoding = encodingRaw.trim.toLowerCase(Locale.ROOT)
-        if (backend != "zisk-stir" && backend != "dual") {
-          BadRequest(s"Unsupported backend '$backendRaw': expected 'zisk-stir' or 'dual'")
-        } else if (encoding != "gzip" && encoding != "raw") {
-          BadRequest(s"Unsupported encoding '$encodingRaw': expected 'gzip' or 'raw'")
-        } else {
-          parseOptionalTip(tipParam) match {
-            case Left(err) => BadRequest(err)
-            case Right(tipOpt) =>
-              withCanonicalBundle { (bundle, _) =>
-                serveArtifact(
-                  bundle = bundle,
-                  tipOpt = tipOpt,
-                  artifactOpt = bundle.artifactForCertificate(backend, encoding),
-                  missingMessage = s"Certificate artifact not available for backend=$backend, encoding=$encoding"
-                )
-              }
-          }
-        }
-    }
-
-  /**
-    * EIP-0054 §4.3: `GET|HEAD /nipopow/v2/tail?encoding=gzip|raw[&tip=<height>]`
-    */
-  def getTailR: Route =
-    (path("tail") & pathEndOrSingleSlash & (get | head) & parameters("encoding".?, "tip".?)) {
-      (encodingOpt, tipParam) =>
-        val encodingRaw = encodingOpt.getOrElse("gzip")
-        val encoding = encodingRaw.trim.toLowerCase(Locale.ROOT)
-        if (encoding != "gzip" && encoding != "raw") {
-          BadRequest(s"Unsupported encoding '$encodingRaw': expected 'gzip' or 'raw'")
-        } else {
-          parseOptionalTip(tipParam) match {
-            case Left(err) => BadRequest(err)
-            case Right(tipOpt) =>
-              withCanonicalBundle { (bundle, _) =>
-                serveArtifact(
-                  bundle = bundle,
-                  tipOpt = tipOpt,
-                  artifactOpt = bundle.artifactForTail(encoding),
-                  missingMessage = s"Tail artifact not available for encoding=$encoding"
-                )
-              }
-          }
-        }
-    }
-
-  /**
-    * EIP-0054 §4.4: `GET|HEAD /nipopow/v2/l1-archive[?tip=<height>]`
-    */
-  def getL1ArchiveR: Route =
-    (path("l1-archive") & pathEndOrSingleSlash & (get | head) & parameters("tip".?)) { tipParam =>
-      parseOptionalTip(tipParam) match {
-        case Left(err) => BadRequest(err)
-        case Right(tipOpt) =>
-          withCanonicalBundle { (bundle, _) =>
-            serveArtifact(
-              bundle = bundle,
-              tipOpt = tipOpt,
-              artifactOpt = bundle.ziskL1Archive,
-              missingMessage = "Optional ZisK L1 archive artifact is not served by this node"
-            )
-          }
-      }
-    }
 }

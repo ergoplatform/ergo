@@ -54,7 +54,7 @@ case class NodeConfigurationSettings(override val stateType: StateType,
                                      storageRentTokenWhitelist: Seq[String] = Seq.empty,
                                      blacklistedTransactions: Seq[String] = Seq.empty,
                                      checkpoint: Option[CheckpointSettings] = None,
-                                     nipopowV2Settings: NipopowV2Settings = NipopowV2Settings.disabled) extends ClientCapabilities {
+                                     nipopowV2Settings: NipopowV2Settings = NipopowV2Settings()) extends ClientCapabilities {
   /**
     * Whether the node keeping all the full blocks of the blockchain or not.
     * @return true if the blockchain is pruned, false if not
@@ -104,7 +104,7 @@ trait NodeConfigurationReaders extends StateTypeReaders with CheckpointingSettin
       cfg.as[Seq[String]](s"$path.storageRentTokenWhitelist"),
       cfg.as[Seq[String]](s"$path.blacklistedTransactions"),
       cfg.as[Option[CheckpointSettings]](s"$path.checkpoint"),
-      cfg.as[Option[NipopowV2Settings]](s"$path.nipopowV2").getOrElse(NipopowV2Settings.disabled)
+      cfg.as[NipopowV2Settings](s"$path.nipopowV2")
     )
   }
 

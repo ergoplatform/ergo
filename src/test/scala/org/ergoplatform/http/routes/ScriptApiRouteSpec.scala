@@ -76,6 +76,20 @@ class ScriptApiRouteSpec extends AnyFlatSpec
     }
   }
 
+  it should "return the number of required proofs for a threshold script" in {
+    val pk = """PK("3WwUerNahQR1YXyq8AKi5UkKsYeJ99zxrqNqt3BCG4xSGeTERHiQ")"""
+    Seq(2, 3).foreach { k =>
+      val script = s"{ atLeast($k, Coll($pk, $pk, $pk, $pk)) }"
+      val request = executeScriptRequest.mapObject(_.add("script", script.asJson))
+      Post(prefix + "/executeWithContext", request) ~> route ~> check {
+        status shouldBe StatusCodes.OK
+        val value = responseAs[Json].hcursor.downField("value")
+        value.downField("args").as[Seq[Json]].map(_.size) shouldBe Right(4)
+        value.downField("k").as[Int] shouldBe Right(k)
+      }
+    }
+  }
+
   it should "use server-side execution cost limits" in {
     val request = executeScriptRequest.mapObject { root =>
       val context = root("context").flatMap(_.asObject).get

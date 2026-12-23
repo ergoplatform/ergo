@@ -7,11 +7,14 @@ import org.ergoplatform.consensus.{Equal}
 import org.ergoplatform.mining.{AutolykosPowScheme, InputBlockFields}
 import org.ergoplatform.mining.difficulty.DifficultySerializer
 import org.ergoplatform.modifiers.{ErgoFullBlock, OrderingBlockAnnouncementTypeId}
+import org.ergoplatform.modifiers.history.BlockTransactions
+import org.ergoplatform.modifiers.history.extension.Extension
 import org.ergoplatform.modifiers.history.header.{Header}
 import org.ergoplatform.network.ErgoNodeViewSynchronizerMessages._
 import org.ergoplatform.network.message.inputblocks.{OrderingBlockAnnouncement, OrderingBlockAnnouncementMessageSpec}
 import org.ergoplatform.network.message.{InvData, InvSpec, Message, RequestModifierSpec}
 import org.ergoplatform.network.peer.PeerInfo
+import org.ergoplatform.nodeView.ErgoNodeViewHolder.ReceivableMessages.ModifiersFromRemote
 import org.ergoplatform.nodeView.history.{ErgoHistory, ErgoHistoryUtils, ErgoSyncInfoMessageSpec}
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
 import org.ergoplatform.nodeView.state.StateType
@@ -21,7 +24,7 @@ import org.ergoplatform.wallet.utils.FileUtils
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
 import scorex.core.network.NetworkController.ReceivableMessages.{PenalizePeer, SendToNetwork}
-import scorex.core.network.{ConnectedPeer, DeliveryTracker, ModifiersStatus}
+import scorex.core.network.{ConnectedPeer, DeliveryTracker, ModifiersStatus, SendToPeer}
 import scorex.testkit.utils.AkkaFixture
 import scorex.util.{ModifierId, bytesToId}
 
@@ -131,11 +134,12 @@ class OrderingBlockAnnouncementParentCheckSpec extends AnyPropSpec with Matchers
     * Builds an ordering block announcement at `height` naming `parentId`, with a version 2 header declaring
     * `nBits` and extension fields consistent with the header's extension root. The nonce is left at zero.
     */
-  private def announcement(f: Fixture, parentId: ModifierId, height: Int, nBits: Long): OrderingBlockAnnouncement = {
+  private def announcement(f: Fixture, parentId: ModifierId, height: Int, nBits: Long,
+                           prevInputBlockId: Option[Array[Byte]] = None): OrderingBlockAnnouncement = {
     import scorex.crypto.hash.Digest32
 
     val digest = Digest32 @@ Array.fill(32)(0.toByte)
-    val ibExtension = InputBlockFields.toExtensionFields(None, digest, digest)
+    val ibExtension = InputBlockFields.toExtensionFields(prevInputBlockId, digest, digest)
     val block = nextBlock(f.hist.bestFullBlockOpt, f.chain.head.blockTransactions.txs, defaultExtension ++ ibExtension)
     val sol = block.header.powSolution
     val header = block.header.copy(
@@ -307,6 +311,29 @@ class OrderingBlockAnnouncementParentCheckSpec extends AnyPropSpec with Matchers
 
       outcome(f, oba) shouldBe Outcome(stored = true, relayed = true, handedOff = true, penalized = false,
         headerRequests = Seq.empty)
+    }
+  }
+
+  property("header and extension of an ordering block announcement with an unknown input block are processed, block transactions are requested") {
+    withFixture { f =>
+      val tip = f.hist.bestFullBlockOpt.get.header
+      val oba = announcement(f, tip.id, tip.height + 1, requiredNBitsAfter(f, tip),
+        prevInputBlockId = Some(Array.fill(32)(0x5a.toByte)))
+      val ext = Extension(oba.header.id, oba.extensionFields)
+
+      f.send(oba)
+
+      // the extension can not be applied before the header
+      f.viewHolderProbe.expectMsg(ModifiersFromRemote(Seq(oba.header)))
+      f.viewHolderProbe.expectMsg(ModifiersFromRemote(Seq(ext)))
+      f.ncProbe.fishForMessage() {
+        case SendToNetwork(msg, SendToPeer(to)) if msg.spec.messageCode == RequestModifierSpec.messageCode =>
+          to == f.peer && msg.data.get == InvData(BlockTransactions.modifierTypeId, Seq(oba.header.transactionsId))
+        case _ => false
+      }
+      // both are here already, so they are not to be downloaded
+      f.deliveryTracker.status(oba.header.id, Header.modifierTypeId, Seq.empty) shouldBe ModifiersStatus.Received
+      f.deliveryTracker.status(ext.id, Extension.modifierTypeId, Seq.empty) shouldBe ModifiersStatus.Received
     }
   }
 

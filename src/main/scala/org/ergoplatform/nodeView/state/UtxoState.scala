@@ -149,12 +149,10 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
             val emissionBox = extractEmissionBox(fb)
             val meta = metadata(idToVersion(fb.id), fb.header.stateRoot, emissionBox, newStateContext)
 
-            var proofBytes = persistentProver.generateProofAndUpdateStorage(meta)
-
-            if (!store.get(org.ergoplatform.core.idToBytes(fb.id))
-                  .exists(w => java.util.Arrays.equals(w, fb.header.stateRoot))) {
-              throw new Exception("Storage kept roothash is not equal to the declared one")
-            }
+            // the block is written to the database only after the checks of state root and AD proofs root below: far
+            // behind the chain tip previous versions are not kept, so a written block can not be rolled back
+            var writeBlock = storage.prepareUpdate(persistentProver.prover(), meta)
+            var proofBytes = persistentProver.prover().generateProof()
 
             if (!java.util.Arrays.equals(fb.header.stateRoot, persistentProver.digest)) {
               throw new Exception("Calculated stateRoot is not equal to the declared one")
@@ -189,7 +187,8 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
                   mods.foreach( modOp => persistentProver.performOneOperation(modOp))
 
                   // meta is the same as it is block-specific
-                  proofBytes = persistentProver.generateProofAndUpdateStorage(meta)
+                  writeBlock = storage.prepareUpdate(persistentProver.prover(), meta)
+                  proofBytes = persistentProver.prover().generateProof()
                   proofHash = ADProofs.proofDigest(proofBytes)
 
                   if(!java.util.Arrays.equals(fb.header.ADProofsRoot, proofHash)) {
@@ -198,6 +197,13 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
                 case Failure(e) =>
                   throw new Exception("Can't generate state changes on proof regeneration ", e)
               }
+            }
+
+            writeBlock().get
+
+            if (!store.get(org.ergoplatform.core.idToBytes(fb.id))
+                  .exists(w => java.util.Arrays.equals(w, fb.header.stateRoot))) {
+              throw new Exception("Storage kept roothash is not equal to the declared one")
             }
 
             if (fb.adProofs.isEmpty) {

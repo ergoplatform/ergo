@@ -22,7 +22,10 @@ class BlocksApiRouteSpec
   with FailFastCirceSupport
   with Stubs {
 
+  import akka.actor.{Actor, Props}
+  import org.ergoplatform.nodeView.ErgoReadersHolder.GetDataFromHistory
   import org.ergoplatform.utils.ErgoNodeTestConstants._
+  import org.ergoplatform.utils.generators.ChainGenerator.{applyChain, genChain}
   import org.ergoplatform.utils.generators.ValidBlocksGenerators._
 
   val prefix = "/blocks"
@@ -60,6 +63,26 @@ class BlocksApiRouteSpec
         .headers
         .map(_.asJson)
         .asJson shouldEqual responseAs[Json]
+    }
+  }
+
+  it should "return the best full block as the best ordering block when there is a header after it" in {
+    val localHistory = generateHistory()
+    val localChain = genChain(3, localHistory)
+    applyChain(localHistory, localChain.take(2))
+    localHistory.append(localChain.last.header).get
+    localHistory.bestHeaderOpt.value.id shouldBe localChain.last.id
+
+    val readers = system.actorOf(Props(new Actor {
+      override def receive: Receive = { case GetDataFromHistory(f) => sender() ! f(localHistory) }
+    }))
+    val localRoute = BlocksApiRoute(nodeViewRef, readers, settings).route
+
+    Seq("/bestInputBlock", "/bestInputChain").foreach { path =>
+      Get(prefix + path) ~> localRoute ~> check {
+        status shouldBe StatusCodes.OK
+        responseAs[Json].hcursor.get[String]("bestOrdering") shouldBe Right(localChain(1).id)
+      }
     }
   }
 

@@ -26,6 +26,7 @@ final case class ErgoHttpService(
     `Access-Control-Allow-Origin`.*,
     `Access-Control-Allow-Credentials`(true),
     `Access-Control-Allow-Headers`("Authorization", "Content-Type", "X-Requested-With", "api_key",
+      "If-None-Match",
       "openai-conversation-id",
       "openai-ephemeral-user-id",
       "baggage",

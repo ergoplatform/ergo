@@ -32,6 +32,67 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ApiError'
+    NipopowV2File:
+      description: The file. It must not be compressed or decompressed on the way.
+      headers:
+        ETag:
+          description: SHA-256 of the file in lowercase hexadecimal, between double quotes
+          schema:
+            type: string
+        Cache-Control:
+          schema:
+            type: string
+            example: "public, no-cache, no-transform"
+      content:
+        application/octet-stream:
+          schema:
+            type: string
+            format: binary
+    NipopowV2NotModified:
+      description: The file named in If-None-Match is still the current one
+    NipopowV2BadRequest:
+      description: Unknown, repeated, empty or invalid query parameter
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NipopowV2NotFound:
+      description: The node does not have this file, or not for this height
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NipopowV2Unavailable:
+      description: No valid files, node not ready, or snapshot not on the best chain of the node
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+  parameters:
+    NipopowV2Encoding:
+      in: query
+      name: encoding
+      description: With gzip the body is a gzip file. This is not HTTP compression.
+      schema:
+        type: string
+        default: gzip
+        enum:
+          - gzip
+          - raw
+    NipopowV2Tip:
+      in: query
+      name: tip
+      description: Height of the snapshot that the client wants
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+    NipopowV2IfNoneMatch:
+      in: header
+      name: If-None-Match
+      description: ETag of the copy that the client has
+      schema:
+        type: string
   securitySchemes:
     ApiKeyAuth:
       type: apiKey
@@ -1681,6 +1742,69 @@ components:
                 description: Side of the hash, 0 for left and 1 for right
                 type: integer
 
+    NipopowV2Info:
+      type: object
+      required:
+        - specVersion
+        - profile
+        - snapshotTipHeight
+        - snapshotTipId
+        - bootstrapHeight
+        - queryMatureHeight
+        - statementSha256
+        - ziskRootVk
+        - availableBackends
+        - artifacts
+        - nodeFullHeight
+      properties:
+        specVersion:
+          type: string
+          example: "v2.1"
+        profile:
+          type: string
+          example: "V2Production128"
+        snapshotTipHeight:
+          type: integer
+          format: int32
+        snapshotTipId:
+          $ref: '#/components/schemas/ModifierId'
+        bootstrapHeight:
+          type: integer
+          format: int32
+        queryMatureHeight:
+          type: integer
+          format: int32
+        statementSha256:
+          type: string
+        ziskRootVk:
+          type: array
+          description: Key of the ZisK proof, four unsigned 64-bit integers in decimal. A client uses its own copy.
+          items:
+            type: string
+        availableBackends:
+          type: array
+          items:
+            type: string
+          example: ["DualZiskV14OpenVmV21", "ZiskStirV14"]
+        artifacts:
+          type: object
+          description: Size and SHA-256 of each file, by name, for example ziskStirCertGz and tailGz
+          additionalProperties:
+            type: object
+            required:
+              - bytes
+              - sha256
+            properties:
+              bytes:
+                type: integer
+                format: int64
+              sha256:
+                type: string
+        nodeFullHeight:
+          type: integer
+          format: int32
+          description: Height of the last full block of the node
+
     NipopowProof:
       type: object
       required:
@@ -3280,6 +3404,99 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiError'
+
+  /nipopow/v2/info:
+    get:
+      summary: Describe the NiPoPoW V2 files of this node (EIP-0054)
+      description: The routes under /nipopow/v2 exist if ergo.node.nipopowV2.serve is true. They also accept HEAD.
+      operationId: getNipopowV2Info
+      tags:
+        - nipopow
+      responses:
+        '200':
+          description: The snapshot and its files
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NipopowV2Info'
+        '400':
+          $ref: '#/components/responses/NipopowV2BadRequest'
+        '503':
+          $ref: '#/components/responses/NipopowV2Unavailable'
+
+  /nipopow/v2/certificate:
+    get:
+      summary: Download a NiPoPoW V2 certificate (EIP-0054)
+      operationId: getNipopowV2Certificate
+      tags:
+        - nipopow
+      parameters:
+        - in: query
+          name: backend
+          description: Proof system
+          schema:
+            type: string
+            default: zisk-stir
+            enum:
+              - zisk-stir
+              - dual
+        - $ref: '#/components/parameters/NipopowV2Encoding'
+        - $ref: '#/components/parameters/NipopowV2Tip'
+        - $ref: '#/components/parameters/NipopowV2IfNoneMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/NipopowV2File'
+        '304':
+          $ref: '#/components/responses/NipopowV2NotModified'
+        '400':
+          $ref: '#/components/responses/NipopowV2BadRequest'
+        '404':
+          $ref: '#/components/responses/NipopowV2NotFound'
+        '503':
+          $ref: '#/components/responses/NipopowV2Unavailable'
+
+  /nipopow/v2/tail:
+    get:
+      summary: Download the headers after the bootstrap header of the certificate (EIP-0054)
+      operationId: getNipopowV2Tail
+      tags:
+        - nipopow
+      parameters:
+        - $ref: '#/components/parameters/NipopowV2Encoding'
+        - $ref: '#/components/parameters/NipopowV2Tip'
+        - $ref: '#/components/parameters/NipopowV2IfNoneMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/NipopowV2File'
+        '304':
+          $ref: '#/components/responses/NipopowV2NotModified'
+        '400':
+          $ref: '#/components/responses/NipopowV2BadRequest'
+        '404':
+          $ref: '#/components/responses/NipopowV2NotFound'
+        '503':
+          $ref: '#/components/responses/NipopowV2Unavailable'
+
+  /nipopow/v2/l1-archive:
+    get:
+      summary: Download the proofs that a newer certificate can reuse (EIP-0054)
+      operationId: getNipopowV2L1Archive
+      tags:
+        - nipopow
+      parameters:
+        - $ref: '#/components/parameters/NipopowV2Tip'
+        - $ref: '#/components/parameters/NipopowV2IfNoneMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/NipopowV2File'
+        '304':
+          $ref: '#/components/responses/NipopowV2NotModified'
+        '400':
+          $ref: '#/components/responses/NipopowV2BadRequest'
+        '404':
+          $ref: '#/components/responses/NipopowV2NotFound'
+        '503':
+          $ref: '#/components/responses/NipopowV2Unavailable'
 
   /info:
     get:

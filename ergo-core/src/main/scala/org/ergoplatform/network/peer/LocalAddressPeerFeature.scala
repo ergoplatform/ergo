@@ -21,7 +21,8 @@ case class LocalAddressPeerFeature(address: InetSocketAddress) extends PeerFeatu
 
 object LocalAddressPeerFeatureSerializer extends ErgoSerializer[LocalAddressPeerFeature] {
 
-  private val AddressLength = 4
+  private val IPv4AddressLength = 4
+  private val IPv6AddressLength = 16
 
   override def serialize(obj: LocalAddressPeerFeature, w: Writer): Unit = {
     w.putBytes(obj.address.getAddress.getAddress)
@@ -29,7 +30,9 @@ object LocalAddressPeerFeatureSerializer extends ErgoSerializer[LocalAddressPeer
   }
 
   override def parse(r: Reader): LocalAddressPeerFeature = {
-    val fa = r.getBytes(AddressLength)
+    // the address comes without its length, an IPv4 address with a port is always shorter than an IPv6 address
+    val addressLength = if (r.remaining > IPv6AddressLength) IPv6AddressLength else IPv4AddressLength
+    val fa = r.getBytes(addressLength)
     val port = r.getUInt().toIntExact
     LocalAddressPeerFeature(new InetSocketAddress(InetAddress.getByAddress(fa), port))
   }

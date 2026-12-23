@@ -2099,7 +2099,7 @@ components:
 
     ProofOfUpcomingTransactions:
       type: object
-      description: Proof that a block corresponding to given header without PoW contains some transactions and/or an extension field
+      description: Proof that a block corresponding to given header without PoW contains some transactions and/or extension fields
       required:
         - msgPreimage
         - txProofs
@@ -2113,15 +2113,18 @@ components:
           description: Merkle proofs of transactions included into blocks (not necessarily all the block transactions)
           items:
             $ref: '#/components/schemas/MiningMerkleProof'
-        extensionProof:
+        extensionProofs:
+          type: array
           description: >-
-            Merkle proof of the extension field requested in MiningRequest, present only if the field was written.
-            The leaf is the key length byte (0x02), then the key, then the value. The proof is against the extension
-            root in the header given by msgPreimage. The node's check proves membership only; a verifier that needs
-            the field to be the first one must check that every level's side byte is 0 and that the leaf is 0x02,
-            the key, the value
-          allOf:
-            - $ref: '#/components/schemas/MiningMerkleProof'
+            Merkle proofs of the extension fields requested in MiningRequest, one per field and in the order of the
+            request, present only if the fields were written. Field i (counting from 0) is leaf i of the extension
+            Merkle tree. A leaf is the key length byte (0x02), then the key, then the value. The proofs are against
+            the extension root in the header given by msgPreimage. The node's check proves membership only; a
+            verifier that needs a field at its index must check it from the side bytes, the side byte of level j
+            (counting from 0 at the leaf) is bit j of the leaf index, and a level whose digest is left out must
+            have side byte 0
+          items:
+            $ref: '#/components/schemas/MiningMerkleProof'
 
     WorkMessage:
       description: Block candidate related data for external miner to perform work
@@ -2619,23 +2622,28 @@ components:
           example: '020000000000000000000000000000000000000000000000000000000000000001'
         extension:
           description: >-
-            Optional key-value field to write first into the candidate's extension section, for example a
-            merged-mining or sidechain commitment. The key must be 2 bytes long and start with 0x04, the value
-            must be at most 64 bytes long. A present field that does not meet this, or is not an object with
-            base16 key and value, is answered with 400. A null field is the same as no field.
-          type: object
-          required:
-            - key
-            - value
-          properties:
-            key:
-              type: string
-              format: base16
-              example: '0400'
-            value:
-              type: string
-              format: base16
-              example: '0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20'
+            Optional key-value fields to write first into the candidate's extension section, in this order, for
+            example merged-mining or sidechain commitments. Each key must be 2 bytes long and start with 0x04, each
+            value must be at most 64 bytes long, no key may be given twice, and at most 16 fields can be given. A
+            list that does not meet this, or is not a list of objects with base16 key and value, is answered with
+            400, naming the first unusable field by its index (counting from 0), or the number of fields if there are
+            more than 16. A null or empty list is the same as no fields.
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required:
+              - key
+              - value
+            properties:
+              key:
+                type: string
+                format: base16
+                example: '0400'
+              value:
+                type: string
+                format: base16
+                example: '0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20'
 
     FeeHistogramBin:
       description: Fee histogram bin
@@ -5368,7 +5376,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/WorkMessage'
         '400':
-          description: The request can not be decoded, or its public key or extension field can not be used
+          description: The request can not be decoded, or its public key or extension fields can not be used
           content:
             application/json:
               schema:

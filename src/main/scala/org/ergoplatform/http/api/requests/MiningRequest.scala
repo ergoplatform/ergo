@@ -13,27 +13,36 @@ import org.ergoplatform.settings.Algos
   *
   * @param txs      Transactions to include in the block candidate
   * @param pk       String Hexadecimal representation of public key to use as minerPk
-  * @param extension Optional key-value field to write into the candidate's extension section, see
-  *                  `CandidateGenerator.checkExtensionField`. If present, it must be an object with base16 `key`
-  *                  and `value`, else the request does not decode. A null field is the same as no field.
+  * @param extensionFields Key-value fields to write into the candidate's extension section in this order, see
+  *                        `CandidateGenerator.checkExtensionFields`. In JSON, `extension` is a list of objects with
+  *                        base16 `key` and `value`, else the request does not decode. A null or absent list is the
+  *                        same as an empty one.
   */
-case class MiningRequest(txs: Seq[ErgoTransaction], pk: String, extension: Option[(Array[Byte], Array[Byte])] = None)
+case class MiningRequest(txs: Seq[ErgoTransaction],
+                         pk: String,
+                         extensionFields: Seq[(Array[Byte], Array[Byte])] = Seq.empty)
 
 object MiningRequest {
   implicit val miningRequestEncoder: Encoder[MiningRequest] = { request =>
     Json.obj(
       "txs" -> request.txs.asJson,
       "pk" -> Json.fromString(request.pk)
-    ).deepMerge(Json.fromFields(request.extension.map { case (k, v) =>
-      "extension" -> Json.obj("key" -> Algos.encode(k).asJson, "value" -> Algos.encode(v).asJson)
-    }))
+    ).deepMerge(Json.fromFields(
+      if (request.extensionFields.isEmpty) {
+        Seq.empty
+      } else {
+        Seq("extension" -> Json.fromValues(request.extensionFields.map { case (k, v) =>
+          Json.obj("key" -> Algos.encode(k).asJson, "value" -> Algos.encode(v).asJson)
+        }))
+      }
+    ))
   }
 
   // the reason only, emapTry would put the whole stack trace into the failure message
   private val hexDecoder: Decoder[Array[Byte]] =
     Decoder.decodeString.emap(s => Algos.decode(s).toEither.left.map(_.toString))
 
-  private val extensionDecoder: Decoder[(Array[Byte], Array[Byte])] = { cursor =>
+  private val extensionFieldDecoder: Decoder[(Array[Byte], Array[Byte])] = { cursor =>
     for {
       // not an object is reported as such, not as a missing key
       _ <- cursor.as[JsonObject]
@@ -46,8 +55,10 @@ object MiningRequest {
     for {
       txs <- cursor.downField("txs").as[Seq[ErgoTransaction]]
       pk <- cursor.downField("pk").as[String]
-      // absent or null is None, anything else must decode
-      extension <- cursor.downField("extension").as(Decoder.decodeOption(extensionDecoder))
-    } yield MiningRequest(txs, pk, extension)
+      // absent or null is no fields, anything else must be a list, a bad element is reported with its index
+      extensionFields <- cursor.downField("extension")
+        .as(Decoder.decodeOption(Decoder.decodeSeq(extensionFieldDecoder)))
+        .map(_.getOrElse(Seq.empty))
+    } yield MiningRequest(txs, pk, extensionFields)
   }
 }

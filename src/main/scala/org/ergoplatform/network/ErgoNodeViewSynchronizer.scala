@@ -1963,7 +1963,16 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
         viewHolderRef ! ProcessOrderingBlock(oba)
       } else {
         // todo: request full block for now, see todo notes above
+        // the header goes first, the extension and the block transactions can not be applied without it
+        if (deliveryTracker.status(oba.header.id, Header.modifierTypeId, Seq(hr)) == ModifiersStatus.Unknown) {
+          deliveryTracker.setReceivedDirectly(oba.header.id, Header.modifierTypeId, remote)
+          viewHolderRef ! ModifiersFromRemote(Seq(oba.header))
+        }
         val ext = Extension(oba.header.id, oba.extensionFields)
+        if (deliveryTracker.status(ext.id, Extension.modifierTypeId, Seq(hr)) == ModifiersStatus.Unknown) {
+          // already here, so it is not downloaded when the header is applied
+          deliveryTracker.setReceivedDirectly(ext.id, Extension.modifierTypeId, remote)
+        }
         viewHolderRef ! ModifiersFromRemote(Seq(ext))
         val status = deliveryTracker.status(
           oba.header.transactionsId, BlockTransactions.modifierTypeId, Seq(hr)

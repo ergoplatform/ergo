@@ -415,15 +415,25 @@ class AutolykosPowScheme(val k: Int, val n: Int) extends ScorexLogging {
 
   /**
     * Assembles candidate block for external miner with certain transactions included into the block
+    */
+  def deriveExternalCandidate(blockCandidate: CandidateBlock,
+                              pk: ProveDlog,
+                              mandatoryTxIds: Seq[ModifierId]): WorkMessage =
+    deriveExternalCandidate(blockCandidate, pk, mandatoryTxIds, None)
+
+  /**
+    * Assembles candidate block for external miner with certain transactions included into the block
     *
     * @param blockCandidate      - block candidate (contained the transactions)
     * @param pk             - miner pubkey
     * @param mandatoryTxIds - ids of the transactions to include
+    * @param extensionKeyOpt - key of an extension field to provide a proof of membership for
     * @return - block candidate for external miner
     */
   def deriveExternalCandidate(blockCandidate: CandidateBlock,
                               pk: ProveDlog,
-                              mandatoryTxIds: Seq[ModifierId]): WorkMessage = {
+                              mandatoryTxIds: Seq[ModifierId],
+                              extensionKeyOpt: Option[Array[Byte]]): WorkMessage = {
     val headerCandidate = CandidateUtils.deriveUnprovenHeader(blockCandidate)
     val msg = msgByHeader(headerCandidate)
     val b = getB(blockCandidate.nBits)
@@ -433,12 +443,17 @@ class AutolykosPowScheme(val k: Int, val n: Int) extends ScorexLogging {
       Some(headerCandidate.height)
     }
 
-    val proofs = if (mandatoryTxIds.nonEmpty) {
-      // constructs fake block transactions section (BlockTransactions instance) to get proofs from it
-      val fakeHeaderId = scorex.util.bytesToId(Array.fill(org.ergoplatform.sdk.wallet.Constants.ModifierIdLength)(0: Byte))
-      val bt = BlockTransactions(fakeHeaderId, blockCandidate.version, blockCandidate.transactions)
-      val ps = mandatoryTxIds.flatMap { txId => bt.proofFor(txId).map(mp => TransactionMembershipProof(txId, mp)) }
-      Some(ProofOfUpcomingTransactions(headerCandidate, ps))
+    val extensionProofOpt = extensionKeyOpt.flatMap(blockCandidate.extension.proofFor)
+    val proofs = if (mandatoryTxIds.nonEmpty || extensionProofOpt.nonEmpty) {
+      val ps = if (mandatoryTxIds.nonEmpty) {
+        // constructs fake block transactions section (BlockTransactions instance) to get proofs from it
+        val fakeHeaderId = scorex.util.bytesToId(Array.fill(org.ergoplatform.sdk.wallet.Constants.ModifierIdLength)(0: Byte))
+        val bt = BlockTransactions(fakeHeaderId, blockCandidate.version, blockCandidate.transactions)
+        mandatoryTxIds.flatMap { txId => bt.proofFor(txId).map(mp => TransactionMembershipProof(txId, mp)) }
+      } else {
+        Seq.empty
+      }
+      Some(ProofOfUpcomingTransactions(headerCandidate, ps, extensionProofOpt))
     } else {
       None
     }

@@ -118,7 +118,8 @@ case class TransactionsApiRoute(readersHolder: ActorRef,
 
       resolvedInputs.get(input.boxId) match {
         case Some(box) =>
-          baseInput.deepMerge(box.asJson)
+          // the spent box, in the form its id commits to
+          baseInput.deepMerge(ErgoTransaction.withStateBoxVersions(box.asJson))
         case None =>
           baseInput
       }

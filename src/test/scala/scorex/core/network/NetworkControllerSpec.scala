@@ -3,7 +3,9 @@ package scorex.core.network
 import akka.actor.ActorRef
 import akka.io.Tcp
 import akka.testkit.{TestActorRef, TestProbe}
-import org.ergoplatform.network.ErgoNodeViewSynchronizerMessages.DisconnectedPeer
+import akka.util.ByteString
+import org.ergoplatform.network.ErgoNodeViewSynchronizerMessages.{DisconnectedPeer, HandshakedPeer}
+import org.ergoplatform.network.{Handshake, HandshakeSerializer}
 import org.ergoplatform.network.message.MessageConstants.MessageCode
 import org.ergoplatform.network.peer.PeerInfo
 import org.ergoplatform.utils.ErgoCorePropertyTest
@@ -126,6 +128,19 @@ class NetworkControllerSpec extends ErgoCorePropertyTest {
       handler
     }
 
+    // An incoming connection from `remoteAddress` that completes its handshake (the controller then has a message from
+    // the network within the last connection timeout)
+    def handshakeIncoming(
+      controller: TestActorRef[NetworkController],
+      peerManagerProbe: TestProbe,
+      remoteAddress: InetSocketAddress
+    ): Unit = {
+      val connection = establishIncomingConnectionWithHandler(controller, peerManagerProbe, remoteAddress)
+      val peerInfo = PeerInfo(defaultPeerSpec.copy(declaredAddress = Some(remoteAddress)), System.currentTimeMillis())
+      controller.tell(NetworkController.ReceivableMessages.Handshaked(peerInfo), connection.handlerRef)
+      peerManagerProbe.expectMsgType[AddOrUpdatePeer]
+    }
+
     def establishOutgoingConnection(
       controller: TestActorRef[NetworkController],
       peerManagerProbe: TestProbe,
@@ -245,6 +260,43 @@ class NetworkControllerSpec extends ErgoCorePropertyTest {
       connectionProbe.send(controller, Tcp.Connected(testAddress, localAddress))
       connectionProbe.expectMsg(Tcp.Close)
       peerManagerProbe.expectNoMessage(500.millis)
+    }
+  }
+
+  property("transport lifecycle releases an established incoming slot after transport termination") {
+    withFixture { f =>
+      implicit val system = f.system
+      val (controller, peerManager, _) = f.createController(maxConnections = 2)
+      val events = TestProbe("TransportLifecycleEvents")
+      system.eventStream.subscribe(events.ref, classOf[HandshakedPeer])
+      system.eventStream.subscribe(events.ref, classOf[DisconnectedPeer])
+      val address = new InetSocketAddress("203.0.113.40", 9040)
+      val established = f.establishIncomingConnectionWithHandler(controller, peerManager, address)
+      val handshake = HandshakeSerializer.toBytes(Handshake(
+        defaultPeerSpec.copy(declaredAddress = Some(address)),
+        System.currentTimeMillis()
+      ))
+      established.connectionProbe.send(established.handlerRef, Tcp.Received(ByteString(handshake)))
+      events.expectMsgType[HandshakedPeer].remote.handlerRef shouldBe established.handlerRef
+      peerManager.expectMsgType[AddOrUpdatePeer]
+      established.connectionProbe.expectMsg(Tcp.ResumeReading)
+
+      val overflow = TestProbe("TransportLifecycleOverflow")
+      overflow.send(controller, Tcp.Connected(new InetSocketAddress("198.51.100.40", 9140),
+        settings.scorexSettings.network.bindAddress))
+      overflow.expectMsg(Tcp.Close)
+      peerManager.expectNoMessage(200.millis)
+
+      val watcher = TestProbe("TransportLifecycleWatcher")
+      val handlerWatcher = TestProbe("TransportLifecycleHandlerWatcher")
+      watcher.watch(established.connectionProbe.ref)
+      handlerWatcher.watch(established.handlerRef)
+      system.stop(established.connectionProbe.ref)
+      watcher.expectTerminated(established.connectionProbe.ref)
+      handlerWatcher.expectTerminated(established.handlerRef)
+      events.expectMsgType[DisconnectedPeer].peer.handlerRef shouldBe established.handlerRef
+
+      f.beginPendingConnection(controller, peerManager, address)
     }
   }
 
@@ -527,6 +579,26 @@ class NetworkControllerSpec extends ErgoCorePropertyTest {
 
       val outgoingAddress = new InetSocketAddress("8.8.8.8", 8001)
       f.establishOutgoingConnection(controller, peerManagerProbe, tcpManagerProbe, outgoingAddress)
+    }
+  }
+
+  property("a failed dial while other peers talk is reported to the peer manager, which decides whether to remove the peer") {
+    withFixture { f =>
+      val (controller, peerManager, _) = f.createController(maxConnections = 30)
+      f.handshakeIncoming(controller, peerManager, new InetSocketAddress("203.0.113.40", 9040))
+      val dialled = new InetSocketAddress("203.0.113.41", 9041)
+
+      controller ! Tcp.CommandFailed(Tcp.Connect(dialled))
+      peerManager.expectMsg(DialFailed(dialled))
+    }
+  }
+
+  property("a failed dial while no peer has talked for the connection window is not reported") {
+    withFixture { f =>
+      val (controller, peerManager, _) = f.createController(maxConnections = 30)
+
+      controller ! Tcp.CommandFailed(Tcp.Connect(new InetSocketAddress("203.0.113.42", 9042)))
+      peerManager.expectNoMessage(500.millis)
     }
   }
 }

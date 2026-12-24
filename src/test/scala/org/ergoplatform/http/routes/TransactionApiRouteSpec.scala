@@ -451,4 +451,27 @@ class TransactionApiRouteSpec extends AnyFlatSpec
     } shouldEqual v6Tx.id
   }
 
+  it should "render an input's box as the UTXO set will have it when its parent is still in the pool" in {
+    val parent = readFromBlock(v6Tx)
+    val parentBoxId = parent.outputs.head.id
+    val child = atV6(ErgoTransaction(IndexedSeq(Input(parentBoxId, input.spendingProof)),
+      IndexedSeq(new ErgoBoxCandidate(inputBox.value, TrueTree, creationHeight = 0))))
+    val pool = ErgoMemPool.empty(settings)
+      .put(UnconfirmedTransaction(parent, None))
+      .put(UnconfirmedTransaction(child, None))
+    class PoolReaders extends Actor {
+      def receive: PartialFunction[Any, Unit] = {
+        case GetReaders => sender() ! Readers(history, utxoState, pool, wallet)
+        case GetDataFromHistory(f) => sender() ! f(history)
+      }
+    }
+    val poolRoute = TransactionsApiRoute(system.actorOf(Props(new PoolReaders)), nodeViewRef, settings).route
+    Get(prefix + s"/unconfirmed/byTransactionId/${child.id}") ~> poolRoute ~> check {
+      status shouldBe StatusCodes.OK
+      val renderedInput = responseAs[Json].hcursor.downField("inputs").downN(0)
+      renderedInput.downField("boxId").as[String] shouldEqual Right(Base16.encode(parentBoxId))
+      renderedInput.downField("additionalRegisters").downField("R4").as[String] shouldEqual Right(upcastHexBelowV3)
+    }
+  }
+
 }

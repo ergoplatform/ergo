@@ -8,10 +8,11 @@ import org.ergoplatform.nodeView.mempool.OrderedTxPool.WeightedTxId
 import org.ergoplatform.nodeView.state.{ErgoState, ErgoStateContext, UtxoState}
 import org.ergoplatform.settings.{Algos, Constants, ErgoSettings, MonetarySettings, NodeConfigurationSettings}
 import scorex.util.{ModifierId, ScorexLogging, bytesToId}
-import OrderedTxPool.weighted
+import OrderedTxPool.{feeForFactor, saturatedAverage, saturatingAdd, scaledFeePerFactor, weighted}
 import ErgoMemPool.{Available, BudgetExceeded, InputAvailability, Missing, UnresolvedProducer}
 import org.ergoplatform.modifiers.history.header.Header
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils._
+import sigma.Extensions._
 import sigma.VersionContext
 import spire.syntax.all.cfor
 
@@ -287,7 +288,7 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
 
     if (doubleSpendingWtxs.nonEmpty) {
       val ownWtx = weighted(tx, feeF)
-      val doubleSpendingTotalWeight = doubleSpendingWtxs.map(_.weight).sum / doubleSpendingWtxs.size
+      val doubleSpendingTotalWeight = saturatedAverage(doubleSpendingWtxs.toSeq.map(_.weight))
       if (ownWtx.weight > doubleSpendingTotalWeight) {
         val doubleSpendingTxs = doubleSpendingWtxs.map(wtx => pool.orderedTransactions(wtx)).toSeq
         val p = pool.remove(doubleSpendingTxs).put(unconfirmedTransaction, feeF)
@@ -319,7 +320,9 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
   private[mempool] def outputsContainReemissionToken(outputCandidates: Seq[ErgoBoxCandidate],
                                                      ctx: ErgoStateContext): Boolean = {
     val reemissionTokenId = ctx.chainSettings.reemission.reemissionTokenId
-    reemissionTokenId.nonEmpty && outputCandidates.exists(_.tokens.contains(reemissionTokenId))
+    reemissionTokenId.nonEmpty && outputCandidates.exists { output =>
+      output.additionalTokens.exists(_._1.toModifierId == reemissionTokenId)
+    }
   }
 
   /**
@@ -446,7 +449,7 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
     tx.outputs
       .filter(_.ergoTree == settings.chainSettings.monetary.feeProposition)
       .map(_.value)
-      .sum
+      .foldLeft(0L)(saturatingAdd)
   }
 
   /**
@@ -459,7 +462,7 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
   def getRecommendedFee(expectedWaitTimeMinutes: Int, txSize: Int): Long = {
     @tailrec def loop(waitMinutes: Int): Option[Long] =
       Try(stats.histogram(waitMinutes)).toOption match {
-        case Some(bin) if bin.nTxns != 0 => Some(bin.totalFee / bin.nTxns * txSize / 1024)
+        case Some(bin) if bin.nTxns != 0 => Some(feeForFactor(bin.totalFee / bin.nTxns, txSize))
         case _ if waitMinutes < expectedWaitTimeMinutes => loop(waitMinutes + 1)
         case _ => None
       }
@@ -479,7 +482,7 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
     */
   def getExpectedWaitTime(txFee : Long, txSize : Int): Long  = {
     // Create dummy transaction entry
-    val feePerKb = txFee * 1024 / txSize
+    val feePerKb = scaledFeePerFactor(txFee, txSize)
     val dummyModifierId = bytesToId(Array.fill(32)(0.toByte))
     val wtx = WeightedTxId(dummyModifierId, feePerKb, feePerKb, 0)
 

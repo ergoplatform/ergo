@@ -105,6 +105,44 @@ class TransactionApiRouteSpec extends AnyFlatSpec
     }
   }
 
+  import akka.http.scaladsl.model.headers.RawHeader
+  import akka.http.scaladsl.server.AuthorizationFailedRejection
+  import org.ergoplatform.nodeView.state.StateType
+  import org.ergoplatform.settings.ErgoSettings
+
+  // the hash of api key "hello"
+  private def withApiKey(s: ErgoSettings): ErgoSettings = s.copy(scorexSettings = s.scorexSettings.copy(
+    restApi = s.scorexSettings.restApi.copy(apiKeyHash = Some("324dcf027dd4a30a932c441f365a25e86b173defa4b8e58948253471b81b72cf"))))
+  private val digestSettings: ErgoSettings =
+    withApiKey(settings.copy(nodeSettings = settings.nodeSettings.copy(stateType = StateType.Digest)))
+
+  it should "take a submitted transaction without an api key on a node holding the UTXO set" in {
+    val utxoRoute = TransactionsApiRoute(utxoReadersRef, nodeViewRef, withApiKey(settings)).route
+    Post(prefix, tx.asJson) ~> utxoRoute ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual tx.id
+    }
+  }
+
+  it should "require the api key to submit a transaction on a node without the UTXO set" in {
+    val digestRoute = TransactionsApiRoute(digestReadersRef, nodeViewRef, digestSettings).route
+    val txHex = Base16.encode(tx.bytes)
+    Post(prefix, tx.asJson) ~> digestRoute ~> check {
+      rejection shouldBe AuthorizationFailedRejection
+    }
+    Post(prefix + "/bytes", txHex.asJson) ~> digestRoute ~> check {
+      rejection shouldBe AuthorizationFailedRejection
+    }
+    Post(prefix, tx.asJson) ~> RawHeader("api_key", "hello") ~> digestRoute ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual tx.id
+    }
+    Post(prefix + "/bytes", txHex.asJson) ~> RawHeader("api_key", "hello") ~> digestRoute ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual tx.id
+    }
+  }
+
   it should "post chained transactions" in {
     Post(prefix, chainedTx.asJson) ~> route ~> check {
       status shouldBe StatusCodes.BadRequest

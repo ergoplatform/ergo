@@ -2,7 +2,7 @@ package org.ergoplatform.http.api
 
 import akka.actor.{ActorRef, ActorRefFactory}
 import akka.http.scaladsl.model.StatusCodes
-import akka.http.scaladsl.server.{Directive, Directive1, Route, ValidationRejection}
+import akka.http.scaladsl.server.{Directive, Directive0, Directive1, Route, ValidationRejection}
 import akka.pattern.ask
 import io.circe.Json
 import io.circe.syntax._
@@ -179,14 +179,26 @@ case class TransactionsApiRoute(readersHolder: ActorRef,
   }
 
 
-  def sendTransactionR: Route = (pathEnd & post & entity(as[ErgoTransaction])) { tx =>
+  /**
+    * A node without the UTXO set admits a submitted transaction after stateless checks only and announces it to its
+    * peers (`ErgoMemPool.process`: such transactions "can come from the local wallet only"), so there submission takes
+    * the api key, as the wallet routes do.
+    */
+  private val submissionAuth: Directive0 = if (ergoSettings.nodeSettings.stateType.holdsUtxoSet) {
+    pass
+  } else {
+    log.info(s"stateType = ${ergoSettings.nodeSettings.stateType} (no UTXO set): POST /transactions and /transactions/bytes take the api key")
+    withAuth
+  }
+
+  def sendTransactionR: Route = (pathEnd & post & submissionAuth & entity(as[ErgoTransaction])) { tx =>
     validateTransactionAndProcess(tx)(validTx => sendLocalTransactionRoute(nodeViewActorRef, validTx))
   }
 
   /**
     * Validate and broadcast transaction given as hex-encoded bytes
     */
-  def sendTransactionAsBytesR: Route = (path("bytes") & pathEnd & post & entity(as[String])) { txBytesStr =>
+  def sendTransactionAsBytesR: Route = (path("bytes") & pathEnd & post & submissionAuth & entity(as[String])) { txBytesStr =>
     // actual tree version for parsing is properly set in ErgoTreeSerializer inside
     // we check parsed with max version available
     val version = ergoSettings.chainSettings.protocolVersion

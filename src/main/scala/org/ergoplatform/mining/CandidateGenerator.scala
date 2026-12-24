@@ -8,7 +8,7 @@ import org.ergoplatform.mining.AutolykosPowScheme.derivedHeaderFields
 import org.ergoplatform.mining.difficulty.DifficultySerializer
 import org.ergoplatform.modifiers.ErgoFullBlock
 import org.ergoplatform.modifiers.history._
-import org.ergoplatform.modifiers.history.extension.Extension
+import org.ergoplatform.modifiers.history.extension.{Extension, ExtensionCandidate}
 import org.ergoplatform.modifiers.history.header.{Header, HeaderWithoutPow}
 import org.ergoplatform.modifiers.history.popow.NipopowAlgos
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
@@ -160,7 +160,7 @@ class CandidateGenerator(
         // with forced = true, state.cachedCandidate will be ignored in GenerateCandidate processing,
         // but state.previousCachedCandidate will be set to cachedCandidate
         context.become(initialized(state.copy(mpr = mp)))
-        self ! GenerateCandidate(txsToInclude = Seq.empty, reply = false, forced = true)
+        self ! regenerate(state.cachedCandidate, forced = true)
       } else {
         context.become(initialized(state.copy(mpr = mp)))
       }
@@ -182,8 +182,9 @@ class CandidateGenerator(
       val stateWithAppliedTxs =
         state.copy(lastAppliedBlockTxs = Some(header.id -> applied.txIds.toSet), solvedBlock = solvedBlockAfter)
       if (needNewCandidate(state.cachedCandidate, header)) {
+        val regeneration = regenerate(state.cachedCandidate, forced = false)
         context.become(initialized(stateWithAppliedTxs.copy(cachedCandidate = None, cachedPreviousCandidate = None)))
-        self ! GenerateCandidate(txsToInclude = Seq.empty, reply = false, forced = false)
+        self ! regeneration
       } else {
         if (solvedBlockAfter.isEmpty) state.solvedBlock.foreach { released =>
           log.info(
@@ -204,22 +205,31 @@ class CandidateGenerator(
     case SyntacticallyFailedModification(_, modId, error) =>
       onSolvedBlockFailed(state, modId, error)
 
-    case gen @ GenerateCandidate(txsToInclude, reply, forced, optPk) =>
+    case gen @ GenerateCandidate(txsToInclude, reply, forced, optPk, extensionFields) =>
       val senderOpt = if (reply) Some(sender()) else None
       val effectiveMinerPk = optPk.getOrElse(minerPk)
-      if (!forced && cachedFor(state.cachedCandidate, txsToInclude, effectiveMinerPk)) {
+      if (!forced && cachedFor(state.cachedCandidate, txsToInclude, effectiveMinerPk, extensionFields)) {
         senderOpt.foreach(_ ! StatusReply.success(state.cachedCandidate.get))
       } else {
         val start = System.currentTimeMillis()
-        CandidateGenerator.generateCandidate(
-          state.hr,
-          state.sr,
-          state.mpr,
-          effectiveMinerPk,
-          txsToInclude,
-          state.lastAppliedBlockTxs,
-          ergoSettings
+        // A broken store can make this call throw. If the exception left receive,
+        // the restarted actor would get the same readers and throw again, without end.
+        val generated = Try(
+          CandidateGenerator.generateCandidate(
+            state.hr,
+            state.sr,
+            state.mpr,
+            effectiveMinerPk,
+            txsToInclude,
+            state.lastAppliedBlockTxs,
+            ergoSettings,
+            extensionFields
+          )
         ) match {
+          case Success(result) => result
+          case Failure(ex)     => Some(Failure(ex))
+        }
+        generated match {
           case Some(Failure(ex)) =>
             log.error(s"Candidate generation failed", ex)
             senderOpt.foreach(
@@ -331,18 +341,23 @@ object CandidateGenerator extends ScorexLogging {
     * @param candidateBlock  - block candidate
     * @param externalVersion - message for external miner
     * @param txsToInclude    - transactions which were prioritized for inclusion in the block candidate
+    * @param extensionFields - fields written first into the extension section on request of an external miner,
+    *                        in this order
     */
   case class Candidate(
     candidateBlock: CandidateBlock,
     externalVersion: WorkMessage,
-    txsToInclude: Seq[ErgoTransaction]
+    txsToInclude: Seq[ErgoTransaction],
+    extensionFields: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   )
 
+  /** @param extensionFields - fields to write into the extension section, see [[writableExtensionFields]] */
   case class GenerateCandidate(
     txsToInclude: Seq[ErgoTransaction],
     reply: Boolean,
     forced: Boolean,
-    optPk: Option[ProveDlog] = None
+    optPk: Option[ProveDlog] = None,
+    extensionFields: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   )
 
   /** Local state of candidate generator to avoid mutable vars */
@@ -383,19 +398,86 @@ object CandidateGenerator extends ScorexLogging {
    * callers), each different `minerPk` will evict the previous cached candidate and trigger
    * full candidate generation (mempool packing + state proofs). This endpoint assumes a single
    * active miner public key at a time for optimal performance.
+   * The written extension fields must match byte for byte and in the same order, a request without fields to write
+   * matches only a candidate without them.
    */
   def cachedFor(
     candidateOpt: Option[Candidate],
     txs: Seq[ErgoTransaction],
-    minerPk: ProveDlog
+    minerPk: ProveDlog,
+    extensionFields: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   ): Boolean = {
     candidateOpt.isDefined && candidateOpt.exists { c =>
       c.externalVersion.pk == minerPk &&
+        c.extensionFields.map(Extension.kvToLeaf(_).toSeq) ==
+          writableExtensionFields(extensionFields).map(Extension.kvToLeaf(_).toSeq) &&
         (txs.isEmpty || (txs.size == c.txsToInclude.size && txs.forall(
           c.txsToInclude.contains
         )))
     }
   }
+
+  /**
+    * @return the field if it is to be written into the extension section of a candidate (a key of `FieldKeySize`
+    *         bytes starting with `SidechainsDataPrefix` and a value up to `FieldValueMaxSize` bytes), else the reason
+    */
+  def checkExtensionField(key: Array[Byte], value: Array[Byte]): Either[String, (Array[Byte], Array[Byte])] =
+    if (key.length != Extension.FieldKeySize) {
+      Left(s"Extension field key must be ${Extension.FieldKeySize} bytes")
+    } else if (key.head != Extension.SidechainsDataPrefix) {
+      Left(f"Extension field key must start with 0x${Extension.SidechainsDataPrefix}%02x")
+    } else if (value.length > Extension.FieldValueMaxSize) {
+      Left(s"Extension field value must be at most ${Extension.FieldValueMaxSize} bytes")
+    } else {
+      Right(key -> value)
+    }
+
+  /**
+    * Max number of extension fields an external miner can ask to write into a candidate
+    */
+  val MaxCallerExtensionFields: Int = 16
+
+  /**
+    * @return the fields in the same order if they are to be written into the extension section of a candidate (at
+    *         most `MaxCallerExtensionFields` fields, each one allowed by [[checkExtensionField]], no key twice), else
+    *         the reason, naming the first unusable field by its index (counting from 0), or the number of fields if
+    *         there are too many
+    */
+  def checkExtensionFields(fields: Seq[(Array[Byte], Array[Byte])]): Either[String, Seq[(Array[Byte], Array[Byte])]] =
+    if (fields.size > MaxCallerExtensionFields) {
+      Left(s"At most $MaxCallerExtensionFields extension fields can be written, got ${fields.size}")
+    } else {
+      fields.zipWithIndex.foldLeft[Either[String, Vector[(Array[Byte], Array[Byte])]]](Right(Vector.empty)) {
+        case (checkedSoFar, ((key, value), idx)) =>
+          checkedSoFar.flatMap { checked =>
+            checkExtensionField(key, value) match {
+              case Left(reason) =>
+                Left(s"Extension field at index $idx: ${reason.stripPrefix("Extension field ")}")
+              case Right(_) if checked.exists(_._1.sameElements(key)) =>
+                Left(s"Extension field at index $idx: key ${Base16.encode(key)} is given twice")
+              case Right(field) =>
+                Right(checked :+ field)
+            }
+          }
+      }
+    }
+
+  /**
+    * @return `fields` if they are to be written into the extension section of a candidate, else no fields, never a
+    *         part of them, see [[checkExtensionFields]]
+    */
+  def writableExtensionFields(fields: Seq[(Array[Byte], Array[Byte])]): Seq[(Array[Byte], Array[Byte])] =
+    checkExtensionFields(fields).getOrElse(Seq.empty)
+
+  /**
+    * A regeneration started by the node itself keeps the key, the extension fields and the mandatory transactions
+    * of the cached candidate, so a miner polling with them is still served from the cache. Mandatory transactions
+    * already spent are dropped by [[generateCandidate]], as for any request. Without a cached candidate, the node's
+    * own key, no fields and no transactions.
+    */
+  def regenerate(cached: Option[Candidate], forced: Boolean): GenerateCandidate =
+    GenerateCandidate(cached.map(_.txsToInclude).getOrElse(Seq.empty), reply = false, forced = forced,
+      cached.map(_.externalVersion.pk), cached.map(_.extensionFields).getOrElse(Seq.empty))
 
   /** we need new candidate if given block is not parent of our cached block */
   def needNewCandidate(
@@ -497,6 +579,7 @@ object CandidateGenerator extends ScorexLogging {
   }
 
   /**
+    * @param extensionFields - key-value fields to write into the extension section, see [[createCandidate]]
     * @return None if chain is not synced or Some of attempt to create candidate
     */
   def generateCandidate(
@@ -506,7 +589,8 @@ object CandidateGenerator extends ScorexLogging {
     pk: ProveDlog,
     txsToInclude: Seq[ErgoTransaction],
     lastAppliedBlockTxs: Option[(ModifierId, Set[ModifierId])],
-    ergoSettings: ErgoSettings
+    ergoSettings: ErgoSettings,
+    extensionFields: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   ): Option[Try[(Candidate, EliminateTransactions)]] = {
     // mandatory transactions to include into next block taken from the previous candidate
     val stateWithMandatoryTxs = s.withTransactions(txsToInclude)
@@ -556,7 +640,8 @@ object CandidateGenerator extends ScorexLogging {
         poolTransactions,
         emissionTxOpt,
         unspentTxsToInclude,
-        ergoSettings
+        ergoSettings,
+        extensionFields
       )
       if (!chainSynced) {
         log.debug(
@@ -631,6 +716,9 @@ object CandidateGenerator extends ScorexLogging {
     * @param emissionTxOpt           - optional emission transaction
     * @param prioritizedTransactions - transactions which are going into the block in the first place
     *                                (before transactions from the pool). No guarantee of inclusion in general case.
+    * @param extensionFields         - key-value fields requested by an external miner, written first into the
+    *                                extension section in this order if [[writableExtensionFields]] allows them,
+    *                                none of them is written otherwise
     * @return - candidate or an error
     */
   def createCandidate(
@@ -641,7 +729,8 @@ object CandidateGenerator extends ScorexLogging {
                        poolTxs: Seq[UnconfirmedTransaction],
                        emissionTxOpt: Option[ErgoTransaction],
                        prioritizedTransactions: Seq[ErgoTransaction],
-                       ergoSettings: ErgoSettings
+                       ergoSettings: ErgoSettings,
+                       extensionFields: Seq[(Array[Byte], Array[Byte])] = Seq.empty
   ): Try[(Candidate, EliminateTransactions)] =
     Try {
       val popowAlgos = new NipopowAlgos(ergoSettings.chainSettings)
@@ -667,7 +756,7 @@ object CandidateGenerator extends ScorexLogging {
       val updInterlinks       = popowAlgos.updateInterlinks(bestHeaderOpt, bestExtensionOpt)
       val interlinksExtension = popowAlgos.interlinksToExtension(updInterlinks)
       val votingSettings      = ergoSettings.chainSettings.voting
-      val (extensionCandidate, votes: Array[Byte], version: Byte) = bestHeaderOpt
+      val (nodeExtensionCandidate, votes: Array[Byte], version: Byte) = bestHeaderOpt
         .map { header =>
           val newHeight     = header.height + 1
           val currentParams = stateContext.currentParameters
@@ -704,6 +793,10 @@ object CandidateGenerator extends ScorexLogging {
         .getOrElse(
           (interlinksExtension, Array(0: Byte, 0: Byte, 0: Byte), Header.InitialVersion)
         )
+      // fields requested by an external miner go first and in their order, so field i is leaf i of the extension
+      // Merkle tree
+      val callerFields = writableExtensionFields(extensionFields)
+      val extensionCandidate = ExtensionCandidate(callerFields) ++ nodeExtensionCandidate
 
       val upcomingContext = state.stateContext.upcoming(
         minerPk.value,
@@ -826,7 +919,8 @@ object CandidateGenerator extends ScorexLogging {
         ergoSettings.chainSettings.powScheme.deriveExternalCandidate(
           block,
           minerPk,
-          prioritizedTransactions.map(_.id)
+          prioritizedTransactions.map(_.id),
+          callerFields.map(_._1)
         )
       }
 
@@ -843,7 +937,7 @@ object CandidateGenerator extends ScorexLogging {
           s"Got candidate block at height ${ErgoHistoryUtils.heightOf(candidate.parentOpt) + 1}" +
           s" with ${candidate.transactions.size} transactions, msg ${Base16.encode(ext.msg)}"
         )
-        Candidate(candidate, ext, prioritizedTransactions) -> eliminate
+        Candidate(candidate, ext, prioritizedTransactions, callerFields) -> eliminate
       }
 
       state.proofsForTransactions(txs) match {

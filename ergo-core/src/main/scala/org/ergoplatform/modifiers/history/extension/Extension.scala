@@ -72,6 +72,11 @@ object Extension extends ApiCodecs {
   val ValidationRulesPrefix: Byte = 0x02
 
   /**
+    * Prefix for keys related to sidechains data. Key space for fields requested by external miners.
+    */
+  val SidechainsDataPrefix: Byte = 0x04
+
+  /**
     * Id a type of network object encoding extension
     */
   val modifierTypeId: NetworkObjectTypeId.Value = ExtensionTypeId.value

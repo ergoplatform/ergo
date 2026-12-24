@@ -17,7 +17,6 @@ import org.ergoplatform.nodeView.LocallyGeneratedModifier
 import org.ergoplatform.utils.ScorexEncoding
 import scorex.crypto.authds.ADDigest
 import scorex.util.ScorexLogging
-import sigma.VersionContext
 
 import scala.util.{Failure, Success, Try}
 
@@ -64,15 +63,7 @@ class DigestState protected(override val version: VersionTag,
 
   def validate(mod: BlockSection): Try[Unit] = mod match {
     case fb: ErgoFullBlock =>
-      val versionContext =
-        if (fb.header.version >= Header.Interpreter60Version &&
-          fb.header.version <= VersionContext.MaxSupportedScriptVersion + 1) {
-          Header.scriptAndTreeFromBlockVersions(fb.header.version)
-        } else {
-          VersionContext.current
-        }
-      VersionContext.withVersions(versionContext.activatedVersion, versionContext.ergoTreeVersion) {
-        fb.adProofs match {
+      fb.adProofs match {
         case None =>
           Failure(new Exception("Empty proofs when trying to apply full block to Digest state"))
         case Some(proofs) if !java.util.Arrays.equals(ADProofs.proofDigest(proofs.proofBytes), fb.header.ADProofsRoot) =>
@@ -84,7 +75,6 @@ class DigestState protected(override val version: VersionTag,
             validateTransactions(txs, declaredHash, proofs, currentStateContext)
           }
       }
-    }
 
     case _: Header => Success(Unit)
 

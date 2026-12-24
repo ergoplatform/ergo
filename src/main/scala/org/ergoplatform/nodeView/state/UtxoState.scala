@@ -22,7 +22,6 @@ import scorex.crypto.authds.{ADDigest, ADValue}
 import scorex.crypto.hash.Digest32
 import scorex.db.{ByteArrayWrapper, LDBVersionedStore}
 import scorex.util.ModifierId
-import sigma.VersionContext
 
 import scala.util.{Failure, Success, Try}
 
@@ -136,15 +135,7 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
         }
       }
 
-      val versionContext =
-        if (fb.header.version >= Header.Interpreter60Version &&
-          fb.header.version <= VersionContext.MaxSupportedScriptVersion + 1) {
-          Header.scriptAndTreeFromBlockVersions(fb.header.version)
-        } else {
-          VersionContext.current
-        }
-      VersionContext.withVersions(versionContext.activatedVersion, versionContext.ergoTreeVersion) {
-        persistentProver.synchronized {
+      persistentProver.synchronized {
         val height = fb.header.height
 
         log.debug(s"Trying to apply full block with header ${fb.header.encodedId} at height $height")
@@ -230,7 +221,6 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
           Failure(e)
         }
       }
-    }
 
     case bs: BlockSection =>
       log.warn(s"Only full-blocks are expected, found $bs")

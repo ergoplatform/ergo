@@ -24,11 +24,11 @@ import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, bytesToId}
 import scorex.util.encode.Base16
 import sigma.VersionContext
-import sigma.ast.{ByteArrayConstant, ErgoTree}
+import sigma.ast.{ByteArrayConstant, ConcreteCollection, ErgoTree, IntConstant, SLong, Upcast}
 import sigma.data.ProveDlog
 import sigma.interpreter.ProverResult
 import sigmastate.crypto.DLogProtocol.DLogProverInput
-import sigma.ast.{ByteArrayConstant, ErgoTree}
+import sigma.ast.{ByteArrayConstant, ConcreteCollection, ErgoTree, IntConstant, SLong, Upcast}
 import sigma.data.ProveDlog
 import sigmastate.crypto.DLogProtocol.DLogProverInput
 import sigma.interpreter.ProverResult
@@ -87,6 +87,35 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues with
     } finally {
       restarted.closeStorage()
       digest.close()
+    }
+  }
+
+  property("v4 block application preserves state root with upcast registers") {
+    val fundingBox = new ErgoBoxCandidate(1000000000L, TrueTree, 0)
+      .toBox(bytesToId(Array.fill(32)(0.toByte)), 0)
+    val state = UtxoState.fromBoxHolder(
+      BoxHolder(Seq(fundingBox)), None, createTempDir, settings, Devnet60LaunchParameters)
+    try {
+      val tx = validTransactionFromBoxes(IndexedSeq(fundingBox), outputsProposition = TrueTree)
+      val upcastRegister = ConcreteCollection(Array(Upcast(IntConstant(1), SLong)), SLong)
+      val outputWithRegister = tx.outputCandidates.map { output =>
+        new ErgoBoxCandidate(
+          output.value,
+          output.ergoTree,
+          output.creationHeight,
+          output.additionalTokens,
+          Map(R4 -> upcastRegister))
+      }.toIndexedSeq
+      val txWithRegister = tx.copy(outputCandidates = outputWithRegister)
+      val block = validFullBlock(
+        None, state, Seq(txWithRegister), blockVersion = Header.Interpreter60Version)
+
+      val applied = VersionContext.withVersions(1, 1) {
+        state.applyModifier(block, None)(_ => ()).get
+      }
+      applied.version shouldEqual block.id
+    } finally {
+      state.closeStorage()
     }
   }
 

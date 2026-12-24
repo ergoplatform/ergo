@@ -40,7 +40,7 @@ import sigma.VersionContext
 
 import scala.annotation.tailrec
 import scala.collection.mutable
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration._
 import scala.util.{Failure, Random, Success}
 
@@ -81,8 +81,8 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
 
   protected val deliveryTimeout: FiniteDuration = networkSettings.deliveryTimeout
 
-  private val minModifiersPerBucket = 8 // minimum of persistent modifiers (excl. headers) to download by single peer
-  private val maxModifiersPerBucket = 12 // maximum of persistent modifiers (excl. headers) to download by single peer
+  private val minModifiersPerBucket = 8 // target minimum persistent IDs per peer/type bucket (excl. headers)
+  private val maxModifiersPerBucket = 12 // target maximum persistent IDs per peer/type bucket (excl. headers)
 
   private val minHeadersPerBucket = 50 // minimum of headers to download by single peer
   private val maxHeadersPerBucket = 400 // maximum of headers to download by single peer
@@ -158,9 +158,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     */
   private var lastCheckForModifiersToDownload: Long = 0L
 
-  // Header and sections of blocks this node mined and has not applied yet (at most the last 4): a mined block is
-  // announced before the node view holder applies it, so a peer's request can arrive before history has it
-  private val MinedBlocksToServe = 4
+  // Header and sections of the last block this node mined, while it is not applied yet: a mined block is announced
+  // before the node view holder applies it, so a peer's request can arrive before history has it. One is enough:
+  // CandidateGenerator takes a new solution only while no mined block is pending; a block posted through
+  // `POST /blocks` before history holds the last one replaces it here
+  private val MinedBlocksToServe = 1
   private var minedToServe: Vector[MinedBlock] = Vector.empty
 
   private def minedModifier(id: ModifierId): Option[(NetworkObjectTypeId.Value, Array[Byte])] =
@@ -172,7 +174,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     minedToServe = minedToServe.filterNot(_.blockIds.contains(id))
 
   // history serves a header or section from the moment it holds it, also when the block does not become the best one
-  // (no LocalBlockApplied then); an id history never receives waits for the drops above or for 4 newer mined blocks
+  // (no LocalBlockApplied then); an id history never receives waits for the drops above or for the next mined block
   private def dropMinedHeld(id: ModifierId): Unit =
     minedToServe = minedToServe.map(block => block.copy(toServe = block.toServe - id)).filter(_.toServe.nonEmpty)
 
@@ -194,6 +196,16 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
    */
   //todo: clear after bootstrapping
   private val nipopowProviders = mutable.Set[ConnectedPeer]()
+
+  // NiPoPoW proof of the chain up to the current best header, for peers which ask for one. Built at most once
+  // per 10 blocks (20 minutes with a 2 minutes block interval), see NipopowTipProofCache.
+  private val nipopowTipProofCache = new NipopowTipProofCache(maxAgeBlocks = 10)
+
+  // peers to answer when the build of that proof which is under way has ended
+  private val nipopowTipProofWaiters = mutable.Set[ConnectedPeer]()
+
+  // more peers than this are not kept waiting for one build; the rest get the stored proof at once
+  private val MaxNipopowTipProofWaiters = 64
 
   /**
     * How many peers should have a utxo set snapshot to start downloading it
@@ -717,14 +729,15 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
   }
 
   /**
-    * Modifier download method that is given min/max constraints for modifiers to download from peers.
-    * It sends requests for modifiers to given peers in optimally sized batches.
+    * Passes a requested count to `fetchMax`, then distributes each returned modifier type
+    * across peer/type buckets. Bounded producers treat the count as per-type; this method
+    * does not enforce a per-type or aggregate cap on returned IDs.
     *
-    * @param maxModifiers          maximum modifiers to download
-    * @param minModifiersPerBucket minimum modifiers to download per bucket
-    * @param maxModifiersPerBucket maximum modifiers to download per bucket
+    * @param maxModifiers          requested count before the peer-count/bucket-target limit
+    * @param minModifiersPerBucket target minimum IDs per peer/type bucket
+    * @param maxModifiersPerBucket target maximum IDs per peer/type bucket
     * @param getPeersOpt           optionally get peers to download from, all peers have the same PeerSyncState
-    * @param fetchMax              function that fetches modifiers, it is passed how many of them tops
+    * @param fetchMax              returns IDs by type; may use the requested count as a per-type bound
     */
   protected def requestDownload(maxModifiers: Int, minModifiersPerBucket: Int, maxModifiersPerBucket: Int)
                                (getPeersOpt: => Option[Iterable[ConnectedPeer]])
@@ -753,7 +766,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
                 s"Downloading from peers : type[$modType] of ${batchSizes.size} batches each of ~ size: ${batchSizes.take(2).max}"
               }.foreach(log.info(_))
           }
-          // bucket represents a peer and a modifierType as we cannot send mixed types to a peer
+          // Each bucket pairs one peer with one modifier type; distribution runs per type.
           modifiersByBucket.foreach { case ((peer, modifierTypeId), modifierIds) =>
             requestBlockSection(modifierTypeId, modifierIds, peer)
           }
@@ -1143,21 +1156,119 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     }
   }
 
+  private def sendNipopowProofBytes(proofBytes: Array[Byte], peer: ConnectedPeer): Unit = {
+    val msg = Message(NipopowProofSpec, Right(proofBytes), None)
+    networkControllerRef ! SendToNetwork(msg, SendToPeer(peer))
+  }
+
+  /**
+    * Send the NiPoPoW proof stored for the last UTXO set snapshot to a peer
+    */
+  private def sendStoredNipopowProof(hr: ErgoHistory, peer: ConnectedPeer): Unit = {
+    hr.readPopowProofBytesFromDb() match {
+      case Some(proofBytes) =>
+        sendNipopowProofBytes(proofBytes, peer)
+      case None =>
+        log.warn(s"No stored nipopow proof to send to $peer")
+    }
+  }
+
+  /**
+    * Answer a peer which asked for a NiPoPoW proof of the chain up to the current best header: with the kept
+    * proof if there is a recent one, otherwise when a new one has been built. The build is done out of this
+    * actor, as it reads a header and an extension from the database for every header of the proof. If the
+    * proof can not be built, the peer gets the stored proof.
+    */
+  private def sendNipopowTipProof(hr: ErgoHistory, peer: ConnectedPeer): Unit = {
+    hr.bestHeaderOpt match {
+      case Some(best) =>
+        val onBestChain: (ModifierId, Int) => Boolean = (id, height) => hr.bestHeaderIdAtHeight(height).contains(id)
+        nipopowTipProofCache.request(best.id, best.height, onBestChain) match {
+          case NipopowTipProofCache.Serve(proofBytes) =>
+            sendNipopowProofBytes(proofBytes, peer)
+          case NipopowTipProofCache.Unavailable =>
+            sendStoredNipopowProof(hr, peer)
+          case NipopowTipProofCache.Wait if nipopowTipProofWaiters.size < MaxNipopowTipProofWaiters =>
+            nipopowTipProofWaiters += peer
+          case NipopowTipProofCache.Wait =>
+            sendStoredNipopowProof(hr, peer)
+          case build: NipopowTipProofCache.Build =>
+            // peers which waited for a build which did not end stay in the set, and are answered by this one
+            if (nipopowTipProofWaiters.size < MaxNipopowTipProofWaiters) {
+              nipopowTipProofWaiters += peer
+            } else {
+              sendStoredNipopowProof(hr, peer)
+            }
+            val started = System.currentTimeMillis()
+            // the proof is of the best header when the build runs, which can be a later one than `best`: it is
+            // kept under the header it ends at, so that it is not served once that header has left the best chain
+            Future(hr.popowProof().map(p => (p.headersChain.last, hr.nipopowSerializer.toBytes(p)))).onComplete { res =>
+              val tookMs = System.currentTimeMillis() - started
+              res.toOption.flatMap(_.toOption) match {
+                case Some((tip, proofBytes)) =>
+                  self ! NipopowTipProofBuilt(build, tip.id, tip.height, Some(proofBytes), tookMs)
+                case None =>
+                  self ! NipopowTipProofBuilt(build, build.headerId, build.height, None, tookMs)
+              }
+            }
+        }
+      case None =>
+        sendStoredNipopowProof(hr, peer)
+    }
+  }
+
+  /**
+    * Keep the NiPoPoW proof built for the current tip (or that it could not be built), and answer the peers
+    * which waited for it
+    */
+  private def nipopowTipProofBuilt(built: NipopowTipProofBuilt, hr: ErgoHistory): Unit = {
+    if (!nipopowTipProofCache.built(built.build, built.headerId, built.height, built.proofBytesOpt)) {
+      // another build was started since this one: the peers which wait are answered when that one has ended
+      log.info(s"Nipopow proof build started @ ${built.build.height} ended after ${built.tookMs} ms, " +
+        s"when another was under way: its result is not used")
+    } else {
+      answerNipopowTipProofWaiters(built, hr)
+    }
+  }
+
+  /**
+    * Send the proof built to the peers which waited for it, or the stored proof if no proof was built or the
+    * header the proof ends at has left the best chain meanwhile
+    */
+  private def answerNipopowTipProofWaiters(built: NipopowTipProofBuilt, hr: ErgoHistory): Unit = {
+    built.proofBytesOpt match {
+      case Some(proofBytes) if hr.bestHeaderIdAtHeight(built.height).contains(built.headerId) =>
+        log.info(s"Built nipopow proof for the current tip (size: ${proofBytes.length}) @ ${built.height}, " +
+          s"in ${built.tookMs} ms, sending it to ${nipopowTipProofWaiters.size} peer(s)")
+        nipopowTipProofWaiters.foreach(peer => sendNipopowProofBytes(proofBytes, peer))
+      case Some(_) =>
+        // the header the proof ends at has left the best chain while the proof was built
+        log.info(s"Nipopow proof built @ ${built.height} (in ${built.tookMs} ms) is not of the best chain any more, " +
+          s"sending the stored proof to ${nipopowTipProofWaiters.size} peer(s)")
+        nipopowTipProofWaiters.foreach(peer => sendStoredNipopowProof(hr, peer))
+      case None =>
+        log.info(s"Nipopow proof for the current tip can not be built @ ${built.height} (tried for ${built.tookMs} ms), " +
+          s"sending the stored proof to ${nipopowTipProofWaiters.size} peer(s)")
+        nipopowTipProofWaiters.foreach(peer => sendStoredNipopowProof(hr, peer))
+    }
+    nipopowTipProofWaiters.clear()
+  }
+
   /**
     * Send NiPoPoW proof to a peer asked it
     */
   private def sendNipopowProof(data: NipopowProofData, hr: ErgoHistory, peer: ConnectedPeer): Unit = {
     if (data.m == hr.P2PNipopowProofM && data.k == hr.P2PNipopowProofK && data.headerIdBytesOpt.isEmpty) {
-      hr.readPopowProofBytesFromDb() match {
-        case Some(proofBytes) =>
-          val msg = Message(NipopowProofSpec, Right(proofBytes), None)
-          networkControllerRef ! SendToNetwork(msg, SendToPeer(peer))
-        case None =>
-          log.warn("No Nipopow Proof available")
+      // a node which is still syncing headers has no current tip to prove
+      if (data.wantsCurrentTip && hr.isHeadersChainSynced) {
+        sendNipopowTipProof(hr, peer)
+      } else {
+        sendStoredNipopowProof(hr, peer)
       }
     } else {
       // for now, we are serving proofs for concrete params only
-      log.warn(s"Peer $peer asked for a nipopow proof which can't be served (params: $data)")
+      log.warn(s"Peer $peer asked for a nipopow proof which can't be served " +
+        s"(m: ${data.m}, k: ${data.k}, header id: ${data.headerId}, pad: ${data.pad.length} byte(s))")
     }
   }
 
@@ -1435,7 +1546,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
               val newPeerCandidates: Seq[ConnectedPeer] = if (modifierTypeId == Header.modifierTypeId) {
                 getPeersForDownloadingHeaders(peer).toSeq
               } else {
-                getPeersForDownloadingBlocks.map(_.toSeq).getOrElse(Seq(peer))
+                // the peer that did not deliver may not have the section, so it is asked again only when it is the
+                // only download peer
+                val blockPeers = getPeersForDownloadingBlocks.map(_.toSeq).getOrElse(Seq(peer))
+                val otherPeers = blockPeers.filterNot(_ == peer)
+                if (otherPeers.nonEmpty) otherPeers else blockPeers
               }
               val newPeer = if (newPeerCandidates.isEmpty) {
                 if (checksDone > FallbackToEqualPeerThreshold) {
@@ -1587,6 +1702,9 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
                                  mempoolReader: ErgoMemPool,
                                  utxoStateReaderOpt: Option[UtxoStateReader],
                                  blockAppliedTxsCache: FixedSizeApproximateCacheQueue): Receive = {
+    case built: NipopowTipProofBuilt =>
+      nipopowTipProofBuilt(built, historyReader)
+
     // Requests BlockSections with `Unknown` status that are defined by block headers but not downloaded yet.
     // Trying to keep size of requested queue equals to `desiredSizeOfExpectingQueue`.
     case CheckModifiersToDownload =>
@@ -1946,6 +2064,21 @@ object ErgoNodeViewSynchronizer {
   class TransactionProcessingCacheRecord(val txBytes: Array[Byte], val source: ConnectedPeer)
 
   case object CheckModifiersToDownload
+
+  /**
+    * Signal from the build of a NiPoPoW proof for the current tip that it has ended
+    *
+    * @param build         - the build, as `NipopowTipProofCache.request` returned it
+    * @param headerId      - last header of the proof; if it could not be built, best header when the build was started
+    * @param height        - its height
+    * @param proofBytesOpt - the proof, or None if it could not be built
+    * @param tookMs        - how long the build took
+    */
+  private case class NipopowTipProofBuilt(build: NipopowTipProofCache.Build,
+                                          headerId: ModifierId,
+                                          height: Int,
+                                          proofBytesOpt: Option[Array[Byte]],
+                                          tookMs: Long)
 
   /**
    * Serializers for block sections and transactions

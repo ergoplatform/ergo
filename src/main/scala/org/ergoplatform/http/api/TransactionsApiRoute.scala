@@ -9,6 +9,7 @@ import io.circe.syntax._
 import org.ergoplatform.{ErgoBox, Input}
 import org.ergoplatform.ErgoBox.{BoxId, NonMandatoryRegisterId, TokenId}
 import org.ergoplatform.http.api.ApiError.BadRequest
+import org.ergoplatform.modifiers.history.header.Header
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, ErgoTransactionSerializer, UnconfirmedTransaction}
 import org.ergoplatform.nodeView.ErgoReadersHolder.{GetReaders, Readers}
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolReader
@@ -188,8 +189,8 @@ case class TransactionsApiRoute(readersHolder: ActorRef,
     */
   def sendTransactionAsBytesR: Route = (path("bytes") & pathEnd & post & entity(as[String])) { txBytesStr =>
     // actual tree version for parsing is properly set in ErgoTreeSerializer inside
-    // we check parsed with max version available
-    val version = ergoSettings.chainSettings.protocolVersion
+    // parse under the highest script version available: the one the protocol (block) version activates
+    val version = Header.scriptFromBlockVersion(ergoSettings.chainSettings.protocolVersion)
     VersionContext.withVersions(version, version) {
       Base16.decode(fromJsonOrPlain(txBytesStr)).flatMap(ErgoTransactionSerializer.parseBytesTry) match {
         case Success(tx) =>
@@ -209,7 +210,8 @@ case class TransactionsApiRoute(readersHolder: ActorRef,
     */
   def checkTransactionAsBytesR: Route = (path("checkBytes") & post & entity(as[String])) { txBytesStr =>
     // actual tree version is properly set in ErgoTreeSerializer inside
-    val version = ergoSettings.chainSettings.protocolVersion
+    // parse under the highest script version available: the one the protocol (block) version activates
+    val version = Header.scriptFromBlockVersion(ergoSettings.chainSettings.protocolVersion)
     VersionContext.withVersions(version, version) {
       Base16.decode(fromJsonOrPlain(txBytesStr)).flatMap(ErgoTransactionSerializer.parseBytesTry) match {
         case Success(tx) =>

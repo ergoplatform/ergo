@@ -712,10 +712,11 @@ class ErgoWalletServiceImpl(override val ergoSettings: ErgoSettings) extends Erg
     val proverSecrets = proverOpt.map(_.secretKeys).getOrElse(Seq.empty)
     val secretsWrapped = secrets.map(_.key).toIndexedSeq
     val secretsProver = ErgoProvingInterpreter(secretsWrapped ++ proverSecrets, parameters)
-    // signed, and its id computed, at the versions a block holding it is parsed at
+    // signed, and its id computed, at the versions a block holding it is parsed at; a copy, as `tx` keeps the
+    // message to sign it may have computed at other versions
     ErgoTransaction.withV6BlockVersions {
       secretsProver
-        .sign(tx, boxesToSpend.toIndexedSeq, dataBoxes.toIndexedSeq, stateContext, hints)
+        .sign(tx.copy(), boxesToSpend.toIndexedSeq, dataBoxes.toIndexedSeq, stateContext, hints)
         .map(ErgoTransaction.apply)
     }
   }

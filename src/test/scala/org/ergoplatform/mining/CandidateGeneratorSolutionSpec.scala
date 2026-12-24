@@ -123,7 +123,7 @@ class CandidateGeneratorSolutionSpec extends AnyFlatSpec with Matchers with Ergo
       try {
         val current = f.candidate(None)
         val (stray, _) = f.solve(current, defaultMinerSecret)
-        f.submitRejected(stray) should include("fits no cached candidate")
+        f.submitRejected(stray) should include("no previous candidate available")
         // the same actor answers with the same cached candidate, so it was not restarted
         (f.candidate(None) eq current) shouldBe true
       } finally system.terminate()
@@ -161,6 +161,39 @@ class CandidateGeneratorSolutionSpec extends AnyFlatSpec with Matchers with Ergo
         val (solution, block) = f.solve(previous, minerA)
         CandidateGenerator.completeBlock(current.candidateBlock, solution).id should not be block.id
         f.submitAccepted(solution, block)
+      } finally system.terminate()
+    }
+
+  it should "keep its candidates after several solutions that fit no candidate, until a new block is applied" in
+    new TestKit(ActorSystem()) {
+      val f = new Fixture(system)
+      try {
+        val (_, current) = f.twoCandidates()
+        (1 to 3).foreach(_ => f.submitRejected(f.solve(current, minerB)._1))
+        (f.candidate(Some(minerB.publicImage)) eq current) shouldBe true
+        val (solution, block) = f.solve(current, minerB)
+        f.submitAccepted(solution, block)
+        // the generator may get the applied block a little after the probe does
+        val next = awaitAssert({
+          val served = f.candidate(Some(minerB.publicImage))
+          served.candidateBlock.parentOpt.map(_.id) shouldBe Some(block.id)
+          served
+        }, applyDelay)
+        val (nextSolution, nextBlock) = f.solve(next, minerB)
+        f.submitAccepted(nextSolution, nextBlock)
+      } finally system.terminate()
+    }
+
+  it should "accept a solution without pk for the previous candidate after several solutions that fit no candidate" in
+    new TestKit(ActorSystem()) {
+      val f = new Fixture(system)
+      try {
+        val (previous, current) = f.twoCandidates()
+        (1 to 3).foreach { _ =>
+          f.submitRejected(f.solve(current, minerB)._1.copy(pk = AutolykosSolution.pkForV2))
+        }
+        val (solution, block) = f.solve(previous, minerA)
+        f.submitAccepted(solution.copy(pk = AutolykosSolution.pkForV2), block)
       } finally system.terminate()
     }
 }

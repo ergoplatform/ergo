@@ -258,6 +258,10 @@ class CandidateGenerator(
         }
       }
 
+    // completeBlock serializes the nonce before PoW validation can reject it.
+    case solution: AutolykosSolution if solution.n.length != 8 =>
+      sender() ! StatusReply.error("Invalid solution nonce length: expected 8 bytes")
+
     case preSolution: AutolykosSolution
         if state.solvedBlock.isEmpty && state.cachedCandidate.nonEmpty =>
       // Inject the selected candidate's pk if it is not externally set (in Autolykos 2).
@@ -276,31 +280,38 @@ class CandidateGenerator(
       def complete(candidate: Candidate): ErgoFullBlock =
         completeBlock(candidate.candidateBlock, solutionFor(candidate))
 
-      val result: StatusReply[Unit] = {
-        val powScheme = ergoSettings.chainSettings.powScheme
-        // Try the current candidate first, then the previous one, as a late solution may be for it
-        val candidates = Seq(state.cachedCandidate, state.cachedPreviousCandidate).flatten
-        candidates.iterator
-          .map(candidate => candidate -> complete(candidate))
-          .find { case (_, block) => powScheme.validate(block.header).isSuccess } match {
-          case Some((candidate, newBlock)) =>
-            if (!state.cachedCandidate.exists(_ eq candidate)) {
-              log.info(s"Using previous candidate as a solution: " + candidate)
-            }
-            log.info(s"New block mined, header: ${newBlock.header}")
-            sendToNodeView(newBlock)
-            context.become(initialized(state.copy(solvedBlock = Some(newBlock))))
-            StatusReply.success(())
-          case None =>
-            // The cached candidates are kept, as a solution that fits none of them says nothing about them
-            val exception = candidates.headOption
-              .flatMap(candidate => powScheme.validate(complete(candidate).header).failed.toOption)
-              .getOrElse(new Exception("no cached candidate"))
-            log.warn(s"Solution fits no cached candidate", exception)
-            StatusReply.error(
-              new Exception(s"Invalid block mined, solution fits no cached candidate: ${exception.getMessage}", exception)
-            )
+      val currentBlock = complete(state.cachedCandidate.get)
+      val validatedCandidate: Either[Throwable, (ErgoFullBlock, Try[Unit])] =
+        ergoSettings.chainSettings.powScheme.validate(currentBlock.header) match {
+          case success @ Success(_) => Right(currentBlock -> success)
+          case Failure(exception) =>
+            state.cachedPreviousCandidate.map { candidate =>
+              log.info(s"Trying previous candidate, msg ${Base16.encode(candidate.externalVersion.msg)}")
+              val previousBlock = complete(candidate)
+              previousBlock -> ergoSettings.chainSettings.powScheme.validate(previousBlock.header)
+            }.toRight(exception)
         }
+      val result: StatusReply[Unit] = validatedCandidate match {
+        case Right((newBlock, validation)) =>
+          log.info(s"New block mined, header: ${newBlock.header}")
+          validation match {
+            case Success(_) =>
+              sendToNodeView(newBlock)
+              context.become(initialized(state.copy(solvedBlock = Some(newBlock))))
+              StatusReply.success(())
+            case Failure(exception) =>
+              // Keep both candidates available for a later solution.
+              log.warn(s"Solution fits neither the current nor the previous candidate: ${exception.getMessage}")
+              StatusReply.error(
+                new Exception(s"Invalid block mined: ${exception.getMessage}", exception)
+              )
+          }
+        case Left(exception) =>
+          // Keep the current candidate available for a later solution.
+          StatusReply.error(new Exception(
+            s"Invalid solution for current candidate and no previous candidate available: ${exception.getMessage}",
+            exception
+          ))
       }
       log.info(s"Processed solution $preSolution with the result $result")
       sender() ! result

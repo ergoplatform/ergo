@@ -7,21 +7,23 @@ import org.ergoplatform.mining._
 import org.ergoplatform.modifiers.ErgoFullBlock
 import org.ergoplatform.modifiers.history.extension.Extension
 import org.ergoplatform.modifiers.history.header.Header
-import org.ergoplatform.modifiers.history.{ADProofs, BlockTransactions}
+import org.ergoplatform.modifiers.history.{ADProofs, BlockTransactions, BlockTransactionsSerializer}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnsignedErgoTransaction}
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils._
 import org.ergoplatform.modifiers.transaction.TooHighCostError
 import org.ergoplatform.core.{idToVersion, versionToBytes}
 import org.ergoplatform.nodeView.ErgoNodeViewHolder
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
+import org.ergoplatform.settings.Devnet60LaunchParameters
 import org.ergoplatform.settings.Constants.FalseTree
 import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators._
-import org.ergoplatform.utils.{ErgoCorePropertyTest, RandomWrapper}
+import org.ergoplatform.utils.{ErgoCompilerHelpers, ErgoCorePropertyTest, RandomWrapper}
 import org.scalatest.OptionValues
 import scorex.crypto.authds.ADKey
 import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, bytesToId}
 import scorex.util.encode.Base16
+import sigma.VersionContext
 import sigma.ast.{ByteArrayConstant, ErgoTree}
 import sigma.data.ProveDlog
 import sigma.interpreter.ProverResult
@@ -37,7 +39,7 @@ import scala.concurrent.duration.Duration
 import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutor, Future}
 import scala.util.Try
 
-class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues {
+class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues with ErgoCompilerHelpers {
   import org.ergoplatform.utils.ErgoNodeTestConstants._
   import org.ergoplatform.utils.ErgoCoreTestConstants._
   import org.ergoplatform.utils.generators.ErgoCoreTransactionGenerators._
@@ -45,6 +47,48 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues {
   import org.ergoplatform.utils.generators.ValidBlocksGenerators._
 
   private val emptyModifierId: ModifierId = bytesToId(Array.fill(32)(0.toByte))
+
+  property("v4 blocks keep their version context after restart") {
+    val fundingBox = new ErgoBoxCandidate(1000000000L, TrueTree, 0)
+      .toBox(bytesToId(Array.fill(32)(0.toByte)), 0)
+    val dir = createTempDir
+    val initialState = UtxoState.fromBoxHolder(
+      BoxHolder(Seq(fundingBox)), None, dir, settings, Devnet60LaunchParameters)
+    val ergoTree = compileSourceV6("sigmaProp(Global.serialize(2).size > 0)", treeVersion = 3)
+    val tx1 = validTransactionFromBoxes(IndexedSeq(fundingBox), outputsProposition = ergoTree)
+    val block1 = validFullBlock(
+      None, initialState, Seq(tx1), blockVersion = Header.Interpreter60Version)
+
+    def parseBlockTransactions(block: ErgoFullBlock): ErgoFullBlock = {
+      val parsed = VersionContext.withVersions(1, 1) {
+        BlockTransactionsSerializer.parseBytes(
+          BlockTransactionsSerializer.toBytes(block.blockTransactions))
+      }
+      block.copy(blockTransactions = parsed)
+    }
+
+    val afterBlock1 = initialState.applyModifier(parseBlockTransactions(block1), None)(_ => ()).get
+    afterBlock1.closeStorage()
+
+    val restarted = UtxoState.create(dir, settings)
+    val digestDir = createTempDir
+    val digest = DigestState.recover(
+      restarted.version, restarted.rootDigest, restarted.stateContext, digestDir, settings).get
+    try {
+      val tx2 = validTransactionFromBoxes(tx1.outputs, outputsProposition = TrueTree)
+      val block2 = validFullBlock(
+        Some(block1), restarted, Seq(tx2), blockVersion = Header.Interpreter60Version)
+      val parsedBlock2 = parseBlockTransactions(block2)
+
+      VersionContext.withVersions(1, 1) {
+        restarted.applyModifier(parsedBlock2, None)(_ => ()).isSuccess shouldBe true
+        digest.applyModifier(parsedBlock2, None)(_ => ()).isSuccess shouldBe true
+      }
+    } finally {
+      restarted.closeStorage()
+      digest.close()
+    }
+  }
 
   property("Founders box workflow") {
     var (us, bh) = createUtxoState(settings)

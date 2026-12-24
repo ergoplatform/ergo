@@ -202,7 +202,8 @@ object ValidBlocksGenerators
   def validFullBlock(parentOpt: Option[ErgoFullBlock],
                      utxoState: UtxoState,
                      transactions: Seq[ErgoTransaction],
-                     timeOpt: Option[Long] = None): ErgoFullBlock = {
+                     timeOpt: Option[Long] = None,
+                     blockVersion: Byte = Header.InitialVersion): ErgoFullBlock = {
     checkPayload(transactions, utxoState)
 
     val (adProofBytes, updStateDigest) = utxoState.proofsForTransactions(transactions).get
@@ -217,7 +218,7 @@ object ValidBlocksGenerators
         utxoState.stateContext.validationSettings.toExtensionCandidate
     val votes = Array.fill(3)(0: Byte)
 
-    powScheme.proveBlock(parentOpt.map(_.header), Header.InitialVersion, settings.chainSettings.initialNBits, updStateDigest, adProofBytes,
+    powScheme.proveBlock(parentOpt.map(_.header), blockVersion, settings.chainSettings.initialNBits, updStateDigest, adProofBytes,
       transactions, time, extension, votes, defaultMinerSecretNumber).get
   }
 

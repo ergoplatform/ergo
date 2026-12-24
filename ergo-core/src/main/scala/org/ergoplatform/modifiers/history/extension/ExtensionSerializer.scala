@@ -33,7 +33,9 @@ object ExtensionSerializer extends ErgoSerializer[Extension] {
     }
     val serializedSize = r.position - startPosition
     require(serializedSize < Constants.MaxExtensionSizeMax)
-    Extension(headerId, fields.result(), Some(serializedSize))
+    // The field count can be padded without changing the section id, so size
+    // must be computed from the canonical encoding for all nodes to agree.
+    Extension(headerId, fields.result(), None)
   }
 
 }

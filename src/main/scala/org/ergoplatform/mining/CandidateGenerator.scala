@@ -211,15 +211,23 @@ class CandidateGenerator(
         senderOpt.foreach(_ ! StatusReply.success(state.cachedCandidate.get))
       } else {
         val start = System.currentTimeMillis()
-        CandidateGenerator.generateCandidate(
-          state.hr,
-          state.sr,
-          state.mpr,
-          effectiveMinerPk,
-          txsToInclude,
-          state.lastAppliedBlockTxs,
-          ergoSettings
+        // A broken store can make this call throw. If the exception left receive,
+        // the restarted actor would get the same readers and throw again, without end.
+        val generated = Try(
+          CandidateGenerator.generateCandidate(
+            state.hr,
+            state.sr,
+            state.mpr,
+            effectiveMinerPk,
+            txsToInclude,
+            state.lastAppliedBlockTxs,
+            ergoSettings
+          )
         ) match {
+          case Success(result) => result
+          case Failure(ex)     => Some(Failure(ex))
+        }
+        generated match {
           case Some(Failure(ex)) =>
             log.error(s"Candidate generation failed", ex)
             senderOpt.foreach(
@@ -278,7 +286,7 @@ class CandidateGenerator(
           case success @ Success(_) => Right(currentBlock -> success)
           case Failure(exception) =>
             state.cachedPreviousCandidate.map { candidate =>
-              log.info(s"Using previous candidate as a solution: $candidate")
+              log.info(s"Trying previous candidate, msg ${Base16.encode(candidate.externalVersion.msg)}")
               val previousBlock = complete(candidate)
               previousBlock -> ergoSettings.chainSettings.powScheme.validate(previousBlock.header)
             }.toRight(exception)
@@ -292,8 +300,8 @@ class CandidateGenerator(
               context.become(initialized(state.copy(solvedBlock = Some(newBlock))))
               StatusReply.success(())
             case Failure(exception) =>
-              log.warn(s"Removing candidates due to invalid block", exception)
-              context.become(initialized(state.copy(cachedCandidate = None, cachedPreviousCandidate = None)))
+              // Keep both candidates available for a later solution.
+              log.warn(s"Solution fits neither the current nor the previous candidate: ${exception.getMessage}")
               StatusReply.error(
                 new Exception(s"Invalid block mined: ${exception.getMessage}", exception)
               )

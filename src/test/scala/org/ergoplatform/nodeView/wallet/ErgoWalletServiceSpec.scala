@@ -360,6 +360,30 @@ class ErgoWalletServiceSpec
     }
   }
 
+  property("an unsigned transaction whose id was read before is signed over the block's form") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val encodedBoxes =
+          boxesAvailable(makeGenesisBlock(pks.head.pubkey, randomNewAsset), pks.head.pubkey)
+            .map(box => Base16.encode(ErgoBoxSerializer.toBytes(box)))
+        val paymentRequest = PaymentRequest(pks.head, 50000, Array.empty, Map(ErgoBox.R4 -> upcastValue))
+        val boxSelector = new ReplaceCompactCollectBoxSelector(settings.walletSettings.maxInputs, settings.walletSettings.optimalInputs, None)
+        val walletService = new ErgoWalletServiceImpl(settings)
+        val (unsignedTx, inputs, dataInputs) = generateUnsignedTransaction(wState, boxSelector, Seq(paymentRequest),
+          inputsRaw = encodedBoxes, dataInputsRaw = Seq.empty).get
+        // computes, and keeps, the message to sign at the caller's versions
+        val idBefore = unsignedTx.id
+        val signed = walletService.signTransaction(wState.walletVars.proverOpt, unsignedTx, Seq.empty,
+          TransactionHintsBag.empty, Some(inputs), Some(dataInputs), parameters, wState.stateContext)(_ => None).get
+        val read = readFromBlock(signed)
+        read.id shouldBe signed.id
+        idBefore should not be signed.id
+        ErgoSignature.verify(read.messageToSign, read.inputs.head.spendingProof.proof, pks.head.pubkey.value) shouldBe true
+      }
+    }
+  }
+
   property("a block transaction keeps its id through wallet storage, before and after block version 4") {
     val input = Input(ADKey @@ Array.fill(32)(2.toByte), ProverResult(Array.emptyByteArray, ContextExtension.empty))
     val output = new ErgoBoxCandidate(1000000000L, TrueTree, 0, additionalRegisters = Map(ErgoBox.R4 -> upcastValue))

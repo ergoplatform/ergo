@@ -17,6 +17,7 @@ import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.ProcessingOutcome
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.ProcessingOutcome._
 import scorex.util.encode.Base16
 import sigma.ast.ErgoTree
+import sigma.VersionContext
 import sigma.serialization.ErgoTreeSerializer
 
 import scala.concurrent.{ExecutionContextExecutor, Future}
@@ -78,7 +79,10 @@ trait ErgoBaseApiRoute extends ApiRoute with ApiCodecs {
   private def handleErgoTree(value: String): Directive1[ErgoTree] = {
     Base16.decode(fromJsonOrPlain(value)) match {
       case Success(bytes) =>
-        provide(ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(bytes))
+        val version = VersionContext.MaxSupportedScriptVersion
+        provide(VersionContext.withVersions(version, version) {
+          ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(bytes)
+        })
       case _ => reject(ValidationRejection("Invalid hex data"))
     }
 

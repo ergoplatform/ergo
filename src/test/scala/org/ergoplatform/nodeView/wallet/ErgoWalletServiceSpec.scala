@@ -636,6 +636,29 @@ class ErgoWalletServiceSpec
     }
   }
 
+  property("a key derived after unlocking the wallet is listed once") {
+    withInitializationFixture { fixture =>
+      val walletService = fixture.service
+      val pass = SecretString.create("y")
+
+      def deriveNext(ws: ErgoWalletState): (P2PKAddress, ErgoWalletState) = {
+        val (derived, newState) = walletService.deriveNextKey(ws, usePreEip3Derivation = false).get
+        derived.result.get._2 -> fixture.retain(newState)
+      }
+
+      val locked = fixture.retain(walletService.initWallet(fixture.state, fixture.settings, pass, None).get._2)
+      val unlocked = fixture.retain(walletService.unlockWallet(locked, pass, usePreEip3Derivation = false).get)
+      val initialAddresses = unlocked.walletVars.publicKeyAddresses
+      initialAddresses.size shouldBe 1
+
+      val (address1, state1) = deriveNext(unlocked)
+      state1.walletVars.publicKeyAddresses shouldBe initialAddresses :+ address1
+
+      val (address2, state2) = deriveNext(state1)
+      state2.walletVars.publicKeyAddresses shouldBe initialAddresses :+ address1 :+ address2
+    }
+  }
+
   property("key derivation after restoring wallet") {
     withInitializationFixture { fixture =>
       val wpass = SecretString.create("y")

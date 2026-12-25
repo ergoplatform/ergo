@@ -157,17 +157,21 @@ class ErgoNodeTransactionSpec extends ErgoCorePropertyTest with ErgoCompilerHelp
   }
 
   property("spending box must match declared input id") {
-    def withNextIndex(box: ErgoBox): ErgoBox = new ErgoBox(
-      box.value,
-      box.ergoTree,
-      box.additionalTokens,
-      box.additionalRegisters,
-      box.transactionId,
-      (box.index + 1).toShort,
-      box.creationHeight)
+    def withDifferentIndex(box: ErgoBox): ErgoBox = {
+      val differentIndex =
+        if (box.index == Short.MaxValue) box.index - 1 else box.index + 1
+      new ErgoBox(
+        box.value,
+        box.ergoTree,
+        box.additionalTokens,
+        box.additionalRegisters,
+        box.transactionId,
+        differentIndex.toShort,
+        box.creationHeight)
+    }
 
     forAll(validErgoTransactionGen) { case (from, tx) =>
-      val wrongSpendingBox = withNextIndex(from.head)
+      val wrongSpendingBox = withDifferentIndex(from.head)
       val spendingFailure = tx.statefulValidity(
         wrongSpendingBox +: from.tail,
         emptyDataBoxes,

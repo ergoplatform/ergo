@@ -121,11 +121,6 @@ case class ErgoTransaction(override val inputs: IndexedSeq[Input],
 
     val input = inputs(inputIndex.toInt)
 
-    // Just in case, should always be true if client implementation is correct.
-    if (!box.id.sameElements(input.boxId)) {
-      log.error("Critical client error: box is not inputs(inputIndex)")
-    }
-
     val proof = input.spendingProof
     val transactionContext = TransactionContext(boxesToSpend, dataBoxes, this)
     val inputContext = InputContext(inputIndex, proof.extension)
@@ -147,7 +142,14 @@ case class ErgoTransaction(override val inputs: IndexedSeq[Input],
             s"messageToSign: $messageToSign")
           (false, maxCost + 1)
         case Success(result) =>
-          result
+          // Just in case, should always be true if client implementation is correct.
+          if (!box.id.sameElements(input.boxId)) {
+            val message = "Critical client error: box is not inputs(inputIndex)"
+            log.error(message)
+            (false, maxCost + 1)
+          } else {
+            result
+          }
       }
 
     val currCost = addExact(currentTxCost, scriptCost)

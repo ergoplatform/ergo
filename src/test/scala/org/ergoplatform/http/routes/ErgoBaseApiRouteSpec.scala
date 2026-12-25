@@ -39,6 +39,13 @@ class ErgoBaseApiRouteSpec extends AnyFlatSpec
             complete(StatusCodes.OK)
           }
         }
+      } ~
+      path("ergoTree") {
+        post {
+          ergoTree { tree =>
+            complete(tree.isRightParsed.toString)
+          }
+        }
       }
     }
   }
@@ -62,6 +69,13 @@ class ErgoBaseApiRouteSpec extends AnyFlatSpec
 
     Post("/modifiers", Seq("00").asJson) ~> route ~> check {
       status shouldBe StatusCodes.BadRequest
+    }
+  }
+
+  it should "parse v3 ErgoTree input with maximum supported versions" in {
+    Post("/ergoTree", "0b15ea02e4dc650cfe020300020008b20e020102020100") ~> route ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldBe "true"
     }
   }
 }

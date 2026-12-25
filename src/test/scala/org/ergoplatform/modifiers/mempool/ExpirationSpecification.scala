@@ -77,8 +77,9 @@ class ExpirationSpecification extends ErgoCorePropertyTest {
   property("successful spending w. invalid ergotree") {
     forAll(unspendableErgoBoxGen()) { from =>
       // invalid (unparseable) ergo tree
-      val etString = "0e1631393039303063646462363930366462363530336665"
+      val etString = "1a150206022edf0580fcf622d193db060873007e730106"
       val et = ErgoTreeSerializer.DefaultSerializer.deserializeErgoTree(Base16.decode(etString).get)
+      et.root.isLeft shouldBe true
       val modified = injectScript(from, et)
       constructTest(modified, 0, _ => IndexedSeq(modified), expectedValidity = true)
     }

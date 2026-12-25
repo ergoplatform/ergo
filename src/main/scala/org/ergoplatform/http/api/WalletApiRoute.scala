@@ -14,10 +14,8 @@ import org.ergoplatform.nodeView.wallet.ErgoWalletService.ChangeAddressValidatio
 import org.ergoplatform.nodeView.wallet.requests._
 import org.ergoplatform.settings.{ErgoSettings, RESTApiSettings}
 import org.ergoplatform.wallet.Constants
-import org.ergoplatform.wallet.boxes.ErgoBoxSerializer
 import org.ergoplatform.http.api.ApiError.{BadRequest, NotExists}
 import scorex.core.api.http.ApiResponse
-import scorex.util.encode.Base16
 
 import scala.concurrent.Future
 import scala.concurrent.duration._
@@ -238,10 +236,8 @@ case class WalletApiRoute(readersHolder: ActorRef,
 
     def signWithReaders(r: Readers): Future[Try[ErgoTransaction]] = {
       if (tsr.inputs.isDefined) {
-        val boxesToSpend = tsr.inputs.get
-          .flatMap(in => Base16.decode(in).flatMap(ErgoBoxSerializer.parseBytesTry).toOption)
-        val dataBoxes = tsr.dataInputs.getOrElse(Seq.empty)
-          .flatMap(in => Base16.decode(in).flatMap(ErgoBoxSerializer.parseBytesTry).toOption)
+        val boxesToSpend = ErgoWalletServiceUtils.stringsToBoxesTry(tsr.inputs.get).flatMap(_.toOption)
+        val dataBoxes = ErgoWalletServiceUtils.stringsToBoxesTry(tsr.dataInputs.getOrElse(Seq.empty)).flatMap(_.toOption)
 
         if (boxesToSpend.size == tx.inputs.size && dataBoxes.size == tx.dataInputs.size) {
           r.w.signTransaction(tx, secrets, hints, Some(boxesToSpend), Some(dataBoxes))

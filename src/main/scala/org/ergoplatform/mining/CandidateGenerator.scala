@@ -22,7 +22,6 @@ import org.ergoplatform.nodeView.history.{ErgoHistoryReader, ErgoHistoryUtils}
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolReader
 import org.ergoplatform.nodeView.state.{ErgoState, ErgoStateContext, StateType, UtxoStateReader}
 import org.ergoplatform.settings.{Constants, ErgoSettings, ErgoValidationSettingsUpdate, Parameters}
-import org.ergoplatform.sdk.wallet.Constants.MaxAssetsPerBox
 import org.ergoplatform.wallet.interpreter.ErgoInterpreter
 import org.ergoplatform.{ErgoBox, ErgoBoxCandidate, ErgoTreePredef, Input}
 import scorex.crypto.authds.{ADDigest, ADKey, SerializedAdProof}
@@ -910,6 +909,13 @@ object CandidateGenerator extends ScorexLogging {
   }
 
   /**
+    * Maximum number of tokens in the box collecting transaction fees, tokens above it are burned.
+    * A token takes up to 41 bytes in a box (32 for the id and up to 9 for the amount), so a box with this number of
+    * tokens is always below `ErgoBox.MaxBoxSize`. A bigger box would make the fee collecting transaction invalid.
+    */
+  private val MaxFeeBoxTokens: Int = 90
+
+  /**
     * Generate from 0 to 2 transaction that collecting rewards from fee boxes in block transactions `txs` and
     * emission box `emissionBoxOpt`
     */
@@ -1010,7 +1016,7 @@ object CandidateGenerator extends ScorexLogging {
     val feeTxOpt: Option[ErgoTransaction] = if (feeBoxes.nonEmpty) {
       val feeAmount = feeBoxes.map(_.value).sum
       val feeAssets =
-        feeBoxes.toArray.toColl.flatMap(_.additionalTokens).take(MaxAssetsPerBox)
+        feeBoxes.toArray.toColl.flatMap(_.additionalTokens).take(MaxFeeBoxTokens)
       val inputs = feeBoxes.map(b => new Input(b.id, ProverResult.empty))
       val minerBox =
         new ErgoBoxCandidate(feeAmount, minerProp, nextHeight, feeAssets, Map())

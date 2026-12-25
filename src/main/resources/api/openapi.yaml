@@ -1036,8 +1036,13 @@ components:
         - $ref: '#/components/schemas/SigmaBoolean'
         - type: object
         - required:
+            - k
             - args
         - properties:
+            k:
+              description: Number of args which have to be proven
+              type: integer
+              format: int32
             args:
               type: array
               items:

@@ -20,6 +20,7 @@ import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators._
 import org.ergoplatform.utils.{ErgoCompilerHelpers, ErgoCorePropertyTest, RandomWrapper}
 import org.scalatest.OptionValues
 import scorex.crypto.authds.ADKey
+import scorex.crypto.hash.Digest32
 import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, bytesToId}
 import scorex.util.encode.Base16
@@ -716,6 +717,35 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues with
     stateAfterBlock2.rollbackTo(genesisVersion) shouldBe 'failure
     stateAfterBlock2.rootDigest shouldEqual block2.header.stateRoot
     us.closeStorage()
+  }
+
+  property("applyModifier() does not write a block with wrong AD proofs root far behind the chain tip") {
+    // the chain tip is far above, as during initial sync; the second node does not keep versions at all
+    Seq(settings.nodeSettings.keepVersions, 0).foreach { keepVersions =>
+      val st = settings.copy(nodeSettings = settings.nodeSettings.copy(keepVersions = keepVersions))
+      val estimatedTip = Some(keepVersions + 1000)
+      val (us, bh) = createUtxoState(st)
+      val genesis = validFullBlock(parentOpt = None, us, bh)
+      val state = WrappedUtxoState(us, bh, st).applyModifier(genesis, estimatedTip)(_ => ()).get
+      val block = validFullBlock(Some(genesis), state)
+
+      val wrongProofsRoot = Digest32 @@ block.header.ADProofsRoot.map(b => (b ^ 1).toByte)
+      val wrongHeader = block.header.copy(ADProofsRoot = wrongProofsRoot)
+      val wrongBlock = block.copy(
+        header = wrongHeader,
+        blockTransactions = block.blockTransactions.copy(headerId = wrongHeader.id),
+        extension = block.extension.copy(headerId = wrongHeader.id),
+        adProofs = None
+      )
+
+      state.applyModifier(wrongBlock, estimatedTip)(_ => ()) shouldBe 'failure
+      state.rootDigest shouldEqual genesis.header.stateRoot
+      state.store.lastVersionID.get shouldEqual genesis.header.stateRoot
+      state.store.get(versionToBytes(idToVersion(wrongBlock.id))) shouldBe None
+
+      state.applyModifier(block, estimatedTip)(_ => ()).get.rootDigest shouldEqual block.header.stateRoot
+      us.closeStorage()
+    }
   }
 
   private def genExtension(header: Header, sc: ErgoStateContext): Extension = {

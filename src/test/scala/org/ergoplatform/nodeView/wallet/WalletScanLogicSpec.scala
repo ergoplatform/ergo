@@ -111,6 +111,15 @@ class WalletScanLogicSpec extends ErgoCorePropertyTest with DBSpec with WalletTe
     }
   }
 
+  property("extractWalletOutputs finds mining rewards of a key added to the cache") {
+    val cache = WalletCache(pubkeys.init, s).withNewPubkey(pubkeys.last).get
+    val walletVars = WalletVars(None, Seq.empty, Some(cache))(s)
+    val outs = IndexedSeq(new ErgoBoxCandidate(1000, miningScripts.last, creationHeight = 1))
+    val tx = new ErgoTransaction(fakeInputs, IndexedSeq.empty, outs)
+
+    extractWalletOutputs(tx, Some(1), walletVars, None).map(_.scans) shouldBe Seq(Set(Constants.MiningScanId))
+  }
+
   property("extractWalletOutputs filters out boxes with dust") {
     val height = Random.nextInt(200) - 100
     val inclusionHeightOpt = if (height <= 0) None else Some(height)

@@ -1,8 +1,7 @@
 package org.ergoplatform.nodeView.history.storage.modifierprocessors
 
-import org.ergoplatform.consensus.ProgressInfo
 import org.ergoplatform.local.{CorrectNipopowProofVerificationResult, NipopowProofVerificationResult, NipopowVerifier}
-import org.ergoplatform.modifiers.{BlockSection, NetworkObjectTypeId}
+import org.ergoplatform.modifiers.NetworkObjectTypeId
 import org.ergoplatform.modifiers.history.extension.Extension
 import org.ergoplatform.modifiers.history.header.Header
 import org.ergoplatform.modifiers.history.popow.{NipopowAlgos, NipopowProverWithDbAlgs, NipopowProof, NipopowProofSerializer, PoPowHeader, PoPowParams}
@@ -13,7 +12,7 @@ import org.ergoplatform.settings.Constants.HashLength
 import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, ScorexLogging}
 
-import scala.util.Try
+import scala.util.{Failure, Success, Try}
 
 /**
   * Functional component of history storage and processing, which is focused on processing NiPoPoWs and storing
@@ -56,14 +55,11 @@ trait PopowProcessor extends BasicReaders with ScorexLogging {
   val P2PNipopowProofK = ErgoHistoryUtils.P2PNipopowProofK
 
   /**
-    * Checks and appends new header to history
+    * Appends headers of a NiPoPoW proof to history, either all of them or none
     *
-    * @param h - header to process
-    * @param nipopowMode if header is applied with parent potentially not available
-    *                    (which could be the valid case when NiPoPoW proof is used for bootstrapping headers-chain)
-    * @return ProgressInfo - info required for State to be consistent with History
+    * @param headers - headers sorted by height, parent of a header is potentially not available
     */
-  protected def process(h: Header, nipopowMode: Boolean): Try[ProgressInfo[BlockSection]]
+  protected def processPopowHeaders(headers: Seq[Header]): Try[Unit]
 
   /**
     * Checks whether it's time to download full chain after header `header`, see `ToDownloadProcessor`
@@ -146,16 +142,17 @@ trait PopowProcessor extends BasicReaders with ScorexLogging {
       case res: CorrectNipopowProofVerificationResult =>
         if (res.totalProofsProcessed >= nipopowSettings.p2pNipopows) {
           val headersToApply = nipopowVerifier.bestChain.sortBy(_.height) // sorting could be an overkill, but anyway
-          headersToApply.foreach { h =>
-            if (!historyReader.contains(h.id)) {
-              process(h, nipopowMode = true)
-            }
+          processPopowHeaders(headersToApply) match {
+            case Success(_) =>
+              // proof prefix is sparse, so only the best stored header of the proof is used to check whether headers
+              // chain is synced and full blocks could be downloaded
+              headersToApply.lastOption.foreach(toDownload)
+              nipopowVerifier.reset()
+              log.info(s"Nipopow proof applied, best header now is ${historyReader.bestHeaderOpt}")
+            case Failure(e) =>
+              // nothing of the proof is applied, so it is tried again when the next proof comes
+              log.error("Headers of NiPoPoW proof can not be stored", e)
           }
-          // proof prefix is sparse, so only the best stored header of the proof is used to check whether headers
-          // chain is synced and full blocks could be downloaded
-          headersToApply.reverseIterator.find(h => historyReader.contains(h.id)).foreach(toDownload)
-          nipopowVerifier.reset()
-          log.info(s"Nipopow proof applied, best header now is ${historyReader.bestHeaderOpt}")
         } else {
           log.info(s"Processed ${res.totalProofsProcessed} NiPoPoW proofs, quorum needed: ${nipopowSettings.p2pNipopows}")
         }

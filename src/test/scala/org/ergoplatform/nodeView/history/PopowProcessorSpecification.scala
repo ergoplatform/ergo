@@ -1,15 +1,19 @@
 package org.ergoplatform.nodeView.history
 
 import org.ergoplatform.mining.AutolykosPowScheme
-import org.ergoplatform.modifiers.{ErgoFullBlock, SnapshotsInfoTypeId}
+import org.ergoplatform.modifiers.{BlockSection, ErgoFullBlock, SnapshotsInfoTypeId}
 import org.ergoplatform.modifiers.history.HeaderChain
 import org.ergoplatform.modifiers.history.popow.PoPowHeader
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils.GenesisHeight
+import org.ergoplatform.nodeView.history.storage.HistoryStorage
 import org.ergoplatform.nodeView.state.StateType
 import org.ergoplatform.settings.{Constants, NipopowSettings}
 import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.ergoplatform.wallet.utils.FileUtils
+import scorex.db.{ByteArrayWrapper, LDBFactory}
 import scorex.util.ModifierId
+
+import scala.util.{Failure, Try}
 
 class PopowProcessorSpecification extends ErgoCorePropertyTest with FileUtils {
   import org.ergoplatform.utils.HistoryTestHelpers._
@@ -78,6 +82,37 @@ class PopowProcessorSpecification extends ErgoCorePropertyTest with FileUtils {
     receiverHistory.applyPopowProof(popowProof)
     receiverHistory.headersHeight shouldBe senderHistory.headersHeight
     receiverHistory.bestHeaderOpt.get shouldBe senderHistory.bestHeaderOpt.get
+  }
+
+  property("popow proof with a header that can not be stored leaves history empty, and can be applied later") {
+    val (_, proofBytes, genesisId) = senderChainAndProof()
+    val settings = bootstrapSettings(genesisId, blocksToKeep = 60)
+    def openStore(name: String) = LDBFactory.createKvDb(s"${settings.directory}/history/$name")
+    var failingId: Option[ModifierId] = None
+    val storage = new HistoryStorage(openStore("index"), openStore("objects"), openStore("extra"), settings.cacheSettings) {
+      override def insert(indexesToInsert: Array[(ByteArrayWrapper, Array[Byte])],
+                          objectsToInsert: Array[BlockSection],
+                          indexesToRemove: Array[ByteArrayWrapper] = Array.empty): Try[Unit] = {
+        if (objectsToInsert.exists(o => failingId.contains(o.id))) {
+          // objects are written before indexes, so they are left in the storage when writing of indexes fails
+          super.insert(Array.empty[(ByteArrayWrapper, Array[Byte])], objectsToInsert).flatMap(_ => Failure(new Exception("Indexes not written")))
+        } else {
+          super.insert(indexesToInsert, objectsToInsert, indexesToRemove)
+        }
+      }
+    }
+    val history = ErgoHistory.readOrGenerate(settings, storage)(null)
+    val proof = history.nipopowSerializer.parseBytes(proofBytes)
+
+    failingId = Some(proof.suffixTail.head.id)
+    history.applyPopowProof(proof)
+    history.bestHeaderOpt shouldBe None
+
+    failingId = None
+    history.applyPopowProof(proof)
+    history.bestHeaderOpt shouldBe proof.headersChain.lastOption
+    proof.headersChain.filterNot(history.isInBestChain) shouldBe empty
+    history.closeStorage()
   }
 
   property("popow proof application rejects headers failing real Autolykos validation") {

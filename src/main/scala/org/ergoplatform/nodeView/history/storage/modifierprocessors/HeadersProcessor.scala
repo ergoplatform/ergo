@@ -21,6 +21,7 @@ import scorex.util._
 import scorex.util.encode.Base16
 
 import scala.annotation.tailrec
+import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.util.{Failure, Success, Try}
 
@@ -109,8 +110,14 @@ trait HeadersProcessor extends ToDownloadProcessor with PopowProcessor with Scor
 
   def isInBestChain(h: Header): Boolean = bestHeaderIdAtHeight(h.height).contains(h.id)
 
-  override protected def process(h: Header, nipopowMode: Boolean = false): Try[ProgressInfo[BlockSection]] = synchronized {
-    val dataToInsert: (Array[(ByteArrayWrapper, Array[Byte])], Array[BlockSection]) = toInsert(h, nipopowMode)
+  /**
+    * Checks and appends new header to history
+    *
+    * @param h - header to process
+    * @return ProgressInfo - info required for State to be consistent with History
+    */
+  protected def process(h: Header): Try[ProgressInfo[BlockSection]] = synchronized {
+    val dataToInsert: (Array[(ByteArrayWrapper, Array[Byte])], Array[BlockSection]) = toInsert(h)
 
     historyStorage.insert(dataToInsert._1, dataToInsert._2).flatMap { _ =>
       bestHeaderIdOpt match {
@@ -118,35 +125,44 @@ trait HeadersProcessor extends ToDownloadProcessor with PopowProcessor with Scor
           // If we verify transactions, we don't need to send this header to state.
           // If we don't and this is the best header, we should send this header to state to update state root hash
           val toProcess = if (nodeSettings.verifyTransactions || !(bestHeaderId == h.id)) Seq.empty else Seq(h)
-          // Headers of a NiPoPoW proof are checked for full blocks downloading once the whole proof is applied
-          // (see PopowProcessor.applyPopowProof), as the proof prefix is sparse
-          val toDownloadIds = if (nipopowMode) Seq.empty else toDownload(h)
-          Success(ProgressInfo(None, Seq.empty, toProcess, toDownloadIds))
+          Success(ProgressInfo(None, Seq.empty, toProcess, toDownload(h)))
         case None =>
           Failure(CriticalSystemException("History should always have best header on header application"))
       }
     }
   }
 
+  override protected def processPopowHeaders(headers: Seq[Header]): Try[Unit] = synchronized {
+    // a header without height is written again, as a failed attempt may leave its bytes in the storage
+    val newHeaders = headers.filter(h => heightOf(h.id).isEmpty)
+    val scores = mutable.Map.empty[ModifierId, BigInt]
+    val indexes = newHeaders.flatMap { h =>
+      log.info(s"Processing nipopow header ${h.encodedId}")
+      val parentScore = scores.get(h.parentId).orElse(scoreOf(h.parentId)).getOrElse(BigInt(0))
+      val score = parentScore + h.requiredDifficulty
+      scores.put(h.id, score)
+      Seq(
+        headerScoreKey(h.id) -> score.toByteArray,
+        headerHeightKey(h.id) -> Ints.toByteArray(h.height),
+        heightIdsKey(h.height) -> (h.id +: headerIdsAtHeight(h.height)).flatMap(idToBytes).toArray
+      )
+    }
+    // the proof guarantees that its headers are in the best chain, so scores are not compared
+    val bestRow = newHeaders.lastOption.map(h => BestHeaderKey -> idToBytes(h.id))
+    historyStorage.insert((indexes ++ bestRow).toArray, newHeaders.toArray[BlockSection])
+  }
+
   /**
     * Data to add to and remove from the storage to process a header
     * @param h - header to be written into the storage
-    * @param nipopowMode - flag showing whether header `h` is applied sequentially (so parent is already there), or
-    *                     coming after a possible gap (during nipopow application). If true, a gap is possible.
     */
-  private def toInsert(h: Header, nipopowMode: Boolean): (Array[(ByteArrayWrapper, Array[Byte])], Array[BlockSection]) = {
+  private def toInsert(h: Header): (Array[(ByteArrayWrapper, Array[Byte])], Array[BlockSection]) = {
     //todo: construct resulting Array without ++
 
     val requiredDifficulty: Difficulty = h.requiredDifficulty
     val score = scoreOf(h.parentId).getOrElse(BigInt(0)) + requiredDifficulty
 
-    // in nipopow comment, we consider that header we got is in best chain (which is guaranteed by the proof),
-    // so we do not check chain's score (and we do not have it)
-    val bestHeader = if (nipopowMode) {
-      true
-    } else {
-      score > bestHeadersChainScore
-    }
+    val bestHeader = score > bestHeadersChainScore
 
     val bestRow: Seq[(ByteArrayWrapper, Array[Byte])] =
       if (bestHeader) Seq(BestHeaderKey -> idToBytes(h.id)) else Seq.empty
@@ -155,7 +171,6 @@ trait HeadersProcessor extends ToDownloadProcessor with PopowProcessor with Scor
 
     val headerIdsRow = if (bestHeader) {
       if (h.isGenesis) log.info(s"Processing genesis header ${h.encodedId}")
-      if(nipopowMode) log.info(s"Processing nipopow header ${h.encodedId}")
       bestBlockHeaderIdsRow(h, score)
     } else {
       orphanedBlockHeaderIdsRow(h, score)

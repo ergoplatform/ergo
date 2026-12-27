@@ -45,7 +45,12 @@ trait ErgoWalletSupport extends ScorexLogging {
   protected def addSecretToStorage(state: ErgoWalletState, secret: ExtendedSecretKey): Try[ErgoWalletState] =
     state.walletVars.withExtendedKey(secret).flatMap { newWalletVars =>
       state.storage.addPublicKey(secret.publicKey).flatMap { _ =>
-        newWalletVars.stateCacheOpt.get.withNewPubkey(secret.publicKey).map { updCache =>
+        val updCacheTry = newWalletVars.stateCacheProvided match {
+          case Some(cache) => cache.withNewPubkey(secret.publicKey)
+          // without a provided cache, it is built from the keys of the prover, which already include the new one
+          case None => Try(newWalletVars.stateCacheOpt.get)
+        }
+        updCacheTry.map { updCache =>
           state.copy(walletVars = newWalletVars.copy(stateCacheProvided = Some(updCache))(newWalletVars.settings))
         }
       }

@@ -1,7 +1,7 @@
 package org.ergoplatform.nodeView.mempool
 
 import org.ergoplatform.modifiers.history.header.Header
-import org.ergoplatform.{ErgoBoxCandidate, Input}
+import org.ergoplatform.{DataInput, ErgoBoxCandidate, Input}
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.{ProcessingOutcome, SortingOption}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
@@ -722,6 +722,43 @@ class ErgoMemPoolSpec extends AnyFlatSpec
     outcome.isInstanceOf[ProcessingOutcome.Declined] shouldBe true
     outcome.asInstanceOf[ProcessingOutcome.Declined]
       .e.getMessage.contains("not all utxos in place yet") shouldBe true
+  }
+
+  it should "decline transaction with missing data input UTXO, and accept it later" in {
+    val (us, bh) = createUtxoState(settings)
+    val genesis = validFullBlock(None, us, bh)
+    val wus = WrappedUtxoState(us, bh, settings).applyModifier(genesis)(_ => ()).get
+
+    val feeProp = settings.chainSettings.monetary.feeProposition
+    val Seq(parentInput, childInput) = wus.takeBoxes(100).filter(_.ergoTree == TrueTree).take(2)
+
+    // the parent creates a box which the child uses as a data input
+    val dataBoxValue = 100000L
+    val parentTx = ErgoTransaction(
+      IndexedSeq(new Input(parentInput.id, emptyProverResult)),
+      IndexedSeq(
+        new ErgoBoxCandidate(parentInput.value - dataBoxValue, feeProp, creationHeight = 0),
+        new ErgoBoxCandidate(dataBoxValue, TrueTree, creationHeight = 0)
+      )
+    )
+    val childTx = ErgoTransaction(
+      IndexedSeq(new Input(childInput.id, emptyProverResult)),
+      IndexedSeq(DataInput(parentTx.outputs(1).id)),
+      IndexedSeq(new ErgoBoxCandidate(childInput.value, feeProp, creationHeight = 0))
+    )
+
+    // the child comes first
+    val (pool1, outcome1) = ErgoMemPool.empty(settings).process(UnconfirmedTransaction(childTx, None), wus)
+    outcome1.isInstanceOf[ProcessingOutcome.Declined] shouldBe true
+    outcome1.asInstanceOf[ProcessingOutcome.Declined]
+      .e.getMessage.contains("not all utxos in place yet") shouldBe true
+    pool1.isInvalidated(childTx.id) shouldBe false
+
+    val (pool2, outcome2) = pool1.process(UnconfirmedTransaction(parentTx, None), wus)
+    outcome2.isInstanceOf[ProcessingOutcome.Accepted] shouldBe true
+
+    val (_, outcome3) = pool2.process(UnconfirmedTransaction(childTx, None), wus)
+    outcome3.isInstanceOf[ProcessingOutcome.Accepted] shouldBe true
   }
 
   it should "replace multiple double-spending transactions when new one pays more" in {

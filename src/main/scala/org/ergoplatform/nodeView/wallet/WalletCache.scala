@@ -38,6 +38,9 @@ final case class WalletCache(publicKeyAddresses: Seq[P2PKAddress],
 
     // update filter
     scriptsFilter.put(newPkBytes)
+    if (settings.nodeSettings.mining) {
+      WalletCache.miningScripts(Seq(newPk), settings).foreach(script => scriptsFilter.put(script.bytes))
+    }
 
     WalletCache(updAddresses, updTrackedPubKeys, updTrackedBytes, scriptsFilter)
   }

@@ -107,6 +107,9 @@ object ValidationRules {
     txRentDistinctOutputs -> RuleStatus(im => fatal(s"Storage rent recreation inputs should name distinct outputs. ${im.error}", im.modifierId, im.modifierTypeId),
       Seq(classOf[ErgoTransaction]),
       mayBeDisabled = true),
+    txUnreadableOutput -> RuleStatus(im => fatal(s"Every transaction output should be readable from the UTXO set. ${im.error}", im.modifierId, im.modifierTypeId),
+      Seq(classOf[ErgoTransaction]),
+      mayBeDisabled = true),
 
     // header validation
     hdrGenesisParent -> RuleStatus(im => fatal(s"Genesis header should have genesis parent id. ${im.error}", im.modifierId, im.modifierTypeId),
@@ -265,6 +268,12 @@ object ValidationRules {
   val txReemission: Short = 123 // introduced in EIP-27 (soft-fork)
   val txMonotonicHeight: Short = 124 // introduced in v3 blocks
   val txRentDistinctOutputs: Short = 125 // storage rent duplicate var-127 output fix (soft-fork)
+  val txUnreadableOutput: Short = 126
+
+  /**
+    * Height starting from which outputs which can not be read back from the UTXO set are rejected.
+    */
+  val UnreadableOutputActivationHeight: Int = 1948240
 
   /**
     * Height starting from which the `txRentDistinctOutputs` rule is enforced (flag-day

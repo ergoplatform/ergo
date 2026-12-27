@@ -18,7 +18,7 @@ import org.ergoplatform.sdk.wallet.protocol.context.TransactionContext
 import org.ergoplatform.settings.ValidationRules._
 import org.ergoplatform.settings.{Algos, Constants, ErgoValidationSettings}
 import org.ergoplatform.utils.{BoxUtils, ScorexEncoding}
-import org.ergoplatform.wallet.boxes.ErgoBoxAssetExtractor
+import org.ergoplatform.wallet.boxes.{ErgoBoxAssetExtractor, ErgoBoxSerializer}
 import org.ergoplatform.wallet.interpreter.ErgoInterpreter
 import org.ergoplatform.wallet.protocol.context.InputContext
 import org.ergoplatform.wallet.serialization.JsonCodecsWrapper
@@ -29,6 +29,7 @@ import scorex.db.ByteArrayUtils
 import scorex.util.serialization.{Reader, Writer}
 import scorex.util.{ModifierId, ScorexLogging, bytesToId}
 import sigma.data.SigmaConstants.{MaxBoxSize, MaxPropositionBytes}
+import sigma.VersionContext
 import sigma.serialization.{ConstantStore, SigmaByteReader, SigmaByteWriter}
 
 import java.util
@@ -135,10 +136,14 @@ case class ErgoTransaction(override val inputs: IndexedSeq[Input],
       costTry match {
         case Failure(t) =>
           log.warn(s"Tx verification failed: ${t.getMessage}", t)
+          val renderedCtx = Try(JsonCodecsWrapper.ergoLikeContextEncoder.apply(ctx).toString)
+            .getOrElse("<context not serializable at the default version>")
+          val renderedInputCtx = Try(inputContext.toString).getOrElse("<input context not printable>")
+          val renderedProof = Try(proof.toString).getOrElse("<proof not printable>")
           log.warn(s"Tx $id verification context: " +
-            s"${JsonCodecsWrapper.ergoLikeContextEncoder.apply(ctx)} " +
-            s"input context: $inputContext " +
-            s"proof: $proof" +
+            s"$renderedCtx " +
+            s"input context: $renderedInputCtx " +
+            s"proof: $renderedProof" +
             s"messageToSign: $messageToSign")
           (false, maxCost + 1)
         case Success(result) =>
@@ -168,6 +173,15 @@ case class ErgoTransaction(override val inputs: IndexedSeq[Input],
                            maxCreationHeightInInputs: Int): ValidationResult[Long] = {
 
     val blockVersion = stateContext.blockVersion
+    lazy val readableOutput = stateContext.currentHeight < UnreadableOutputActivationHeight || Try {
+      VersionContext.withVersions(1, 1) {
+        val bytes = out.bytes
+        bytes.length > MaxBoxSize.value || {
+          ErgoBoxSerializer.parseBytes(bytes)
+          true
+        }
+      }
+    }.getOrElse(false)
 
     validationBefore
       .validate(txDust, out.value >= BoxUtils.minimalErgoAmount(out, stateContext.currentParameters), InvalidModifier(s"$id, output ${Algos.encode(out.id)}, ${out.value} >= ${BoxUtils.minimalErgoAmount(out, stateContext.currentParameters)}", id, modifierTypeId))
@@ -176,6 +190,7 @@ case class ErgoTransaction(override val inputs: IndexedSeq[Input],
       .validate(txMonotonicHeight, out.creationHeight >= maxCreationHeightInInputs, InvalidModifier(s" ${out.creationHeight} is less than max creation height in inputs($maxCreationHeightInInputs), output id: $id: output $out", id, modifierTypeId))
       .validate(txBoxSize, out.bytes.length <= MaxBoxSize.value, InvalidModifier(s"$id: output $out", id, modifierTypeId))
       .validate(txBoxPropositionSize, out.propositionBytes.length <= MaxPropositionBytes.value, InvalidModifier(s"$id: output $out", id, modifierTypeId))
+      .validate(txUnreadableOutput, readableOutput, InvalidModifier(s"$id: output can not be read back at the default script version", id, modifierTypeId))
   }
 
   @nowarn

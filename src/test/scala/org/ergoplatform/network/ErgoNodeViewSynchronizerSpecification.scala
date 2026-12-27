@@ -18,10 +18,10 @@ import org.ergoplatform.nodeView.ErgoNodeViewHolder.ReceivableMessages.GetDataFr
 import org.ergoplatform.nodeView.history.{ErgoHistory, ErgoHistoryReader, ErgoSyncInfoMessageSpec, ErgoSyncInfoV2}
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
-import org.ergoplatform.nodeView.state.{StateType, UtxoState}
+import org.ergoplatform.nodeView.state.{SnapshotsInfo, StateType, UtxoState}
 import org.ergoplatform.sanity.ErgoSanity._
 import org.ergoplatform.settings.Constants.TrueTree
-import org.ergoplatform.settings.{ErgoSettings, ErgoSettingsReader, UtxoSettings}
+import org.ergoplatform.settings.{Algos, ErgoSettings, ErgoSettingsReader, UtxoSettings}
 import org.ergoplatform.utils.BoxUtils
 import org.ergoplatform.validation.{ParentHeaderNotFoundError, RecoverableModifierError}
 import org.ergoplatform.wallet.utils.FileUtils
@@ -33,7 +33,9 @@ import scorex.core.network.NetworkController.ReceivableMessages.{PenalizePeer, S
 import org.ergoplatform.network.message._
 import org.ergoplatform.network.peer.{PeerInfo, PenaltyType}
 import scorex.core.network.{ConnectedPeer, DeliveryTracker, SendToPeer, SendToPeers}
+import scorex.crypto.authds.avltree.batch.VersionedLDBAVLStorage.splitDigest
 import scorex.crypto.authds.{ADKey, SerializedAdProof}
+import scorex.crypto.hash.Digest32
 import scorex.util.{ModifierId, bytesToId}
 import org.ergoplatform.serialization.ErgoSerializer
 import org.scalatest.propspec.AnyPropSpec
@@ -1994,6 +1996,42 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
         Some(peer))
 
       requestForModifierSent(ncProbe, Extension.modifierTypeId, unknownSectionId)
+    }
+  }
+
+  property("NodeViewSynchronizer: late snapshot manifest is asked with GetManifest from another peer") {
+    withUtxoBootstrapFixture(utxoBootstrap = true) { ctx =>
+      import ctx._
+
+      val header = ctx.chain.last
+      val manifestId = Digest32 @@ splitDigest(header.stateRoot)._1
+      val encodedId = ModifierId @@ Algos.encode(manifestId)
+      val announcers = Seq(39101, 39102).map { port =>
+        peer.copy(connectionId = peer.connectionId.copy(remoteAddress = new InetSocketAddress("127.0.0.1", port)))
+      }
+
+      // peer and number of checks for the manifest request being tracked
+      def tracked: Option[(ConnectedPeer, Int)] =
+        deliveryTracker.getRequestedInfo(ManifestTypeId.value, encodedId).map(ri => ri.peer -> ri.checks)
+
+      // peer the next manifest request is sent to
+      def askedPeer(): ConnectedPeer = ncProbe.fishForSpecificMessage(3.seconds) {
+        case SendToNetwork(msg, _) if msg.spec.messageCode == RequestModifierSpec.messageCode =>
+          fail("a manifest can not be got with RequestModifier")
+        case SendToNetwork(msg, SendToPeer(p)) if msg.spec.messageCode == GetManifestSpec.messageCode =>
+          msg.data.get.asInstanceOf[Array[Byte]] shouldBe manifestId
+          p
+      }
+
+      val offer = SnapshotsInfoSpec.toBytes(new SnapshotsInfo(Map(header.height -> manifestId)))
+      announcers.foreach(p => synchronizerMockRef ! Message(SnapshotsInfoSpec, Left(offer), Some(p)))
+      val firstPeer = askedPeer()
+      eventually(tracked shouldBe Some(firstPeer -> 0))
+
+      synchronizerMockRef ! CheckDelivery(firstPeer, ManifestTypeId.value, encodedId)
+      val secondPeer = askedPeer()
+      announcers.filterNot(_ == firstPeer) shouldBe Seq(secondPeer)
+      eventually(tracked shouldBe Some(secondPeer -> 1))
     }
   }
 

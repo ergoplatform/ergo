@@ -676,8 +676,8 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     }
   }
 
-  private def requestManifest(manifestId: ManifestId, peer: ConnectedPeer): Unit = {
-    deliveryTracker.setRequested(ManifestTypeId.value, ModifierId @@ Algos.encode(manifestId), peer) { deliveryCheck =>
+  private def requestManifest(manifestId: ManifestId, peer: ConnectedPeer, checksDone: Int = 0): Unit = {
+    deliveryTracker.setRequested(ManifestTypeId.value, ModifierId @@ Algos.encode(manifestId), peer, checksDone) { deliveryCheck =>
       context.system.scheduler.scheduleOnce(deliveryTimeout, self, deliveryCheck)
     }
     val msg = Message(GetManifestSpec, Right(manifestId), None)
@@ -1434,6 +1434,19 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
               newPeerOpt match {
                 case Some(newPeer) => requestUtxoSetChunk(Digest32 @@ Algos.decode(modifierId).get, newPeer)
                 case None => log.warn(s"No peer found to download UTXO set chunk $modifierId")
+              }
+            } else if (modifierTypeId == ManifestTypeId.value) {
+              // the peer that did not deliver is asked again only if no other peer announced the manifest
+              val announcers = availableManifests.get(modifierId).map(_._2).getOrElse(Seq.empty)
+              val otherPeers = announcers.filterNot(_ == peer)
+              val candidates = if (otherPeers.nonEmpty) otherPeers else announcers
+              deliveryTracker.setUnknown(modifierId, modifierTypeId)
+              if (candidates.nonEmpty) {
+                val newPeer = candidates(Random.nextInt(candidates.size))
+                log.info(s"Rescheduling request for UTXO set manifest $modifierId , new peer $newPeer")
+                requestManifest(Digest32 @@ Algos.decode(modifierId).get, newPeer, checksDone)
+              } else {
+                log.warn(s"No peer found to download UTXO set manifest $modifierId")
               }
              } else {
                // randomly choose a peer for another block sections download attempt

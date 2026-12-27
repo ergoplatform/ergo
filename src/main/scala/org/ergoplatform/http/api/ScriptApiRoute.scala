@@ -22,6 +22,7 @@ import sigma.data.ProveDlog
 import sigma.serialization.ValueSerializer
 import sigmastate.interpreter.Interpreter
 
+import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 
@@ -71,13 +72,17 @@ case class ScriptApiRoute(readersHolder: ActorRef, ergoSettings: ErgoSettings)
     }
   }
 
+  /** Wallet public keys for the script environment, none for callers without the API key */
+  private def walletKeys(r: Readers, authorized: Boolean): Future[Seq[P2PKAddress]] =
+    if (authorized) r.w.publicKeys(0, loadMaxKeys) else Future.successful(Seq.empty)
+
   private def withWalletAndStateOp[T](op: (Readers) => T)(toRoute: T => Route): Route = {
     onSuccess((readersHolder ? GetReaders).mapTo[Readers].map(r => op(r)))(toRoute)
   }
 
   // todo: unite p2sAddress and p2shAddress, https://github.com/ergoplatform/ergo/issues/2213
-  private def p2sAddressR: Route = (path("p2sAddress") & post & entity(as[CompileRequest])) { compileRequest =>
-    withWalletAndStateOp(r => (r.w.publicKeys(0, loadMaxKeys), r.s.stateContext.blockVersion)) { case (addrsF, bv) =>
+  private def p2sAddressR: Route = (path("p2sAddress") & post & isAuthorized & entity(as[CompileRequest])) { (authorized, compileRequest) =>
+    withWalletAndStateOp(r => (walletKeys(r, authorized), r.s.stateContext.blockVersion)) { case (addrsF, bv) =>
       onSuccess(addrsF) { addrs =>
         val scriptVersion = Header.scriptFromBlockVersion(bv)
         val treeVersion = compileRequest.treeVersion
@@ -92,8 +97,8 @@ case class ScriptApiRoute(readersHolder: ActorRef, ergoSettings: ErgoSettings)
   }
 
 
-  private def p2shAddressR: Route = (path("p2shAddress") & post & entity(as[CompileRequest])) { compileRequest =>
-    withWalletAndStateOp(r => (r.w.publicKeys(0, loadMaxKeys), r.s.stateContext.blockVersion)) { case (addrsF, bv) =>
+  private def p2shAddressR: Route = (path("p2shAddress") & post & isAuthorized & entity(as[CompileRequest])) { (authorized, compileRequest) =>
+    withWalletAndStateOp(r => (walletKeys(r, authorized), r.s.stateContext.blockVersion)) { case (addrsF, bv) =>
       onSuccess(addrsF) { addrs =>
         val scriptVersion = Header.scriptFromBlockVersion(bv)
         val treeVersion = compileRequest.treeVersion

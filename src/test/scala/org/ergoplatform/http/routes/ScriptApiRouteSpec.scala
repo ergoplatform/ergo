@@ -1,6 +1,7 @@
 package org.ergoplatform.http.routes
 
 import akka.http.scaladsl.model.StatusCodes
+import akka.http.scaladsl.model.headers.RawHeader
 import akka.http.scaladsl.server.Route
 import akka.http.scaladsl.testkit.ScalatestRouteTest
 import de.heikoseeberger.akkahttpcirce.FailFastCirceSupport
@@ -13,6 +14,7 @@ import org.ergoplatform.http.api.ScriptApiRoute
 import org.ergoplatform.settings.Constants.TrueTree
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
+import scorex.crypto.hash.Blake2b256
 import scorex.util.encode.Base16
 import sigma.ast.SByte
 import sigma.ast.syntax.CollectionConstant
@@ -316,6 +318,33 @@ class ScriptApiRouteSpec extends AnyFlatSpec
   it should "generate p2shAddress without api_key when auth is enabled" in {
     Post(prefix + "/p2shAddress", Json.obj("source" -> scriptSource.asJson, "treeVersion" -> 0.asJson)) ~> routeWithAuth ~> check {
       status shouldBe StatusCodes.OK
+    }
+  }
+
+  it should "let scripts use wallet public keys only when a request has the right api_key" in {
+    val apiKey = "right key"
+    val restApi = settings.scorexSettings.restApi.copy(apiKeyHash = Some(Base16.encode(Blake2b256(apiKey))))
+    val protectedRoute = ScriptApiRoute(
+      digestReadersRef,
+      settings.copy(scorexSettings = settings.scorexSettings.copy(restApi = restApi))
+    ).route
+    val source = Json.obj("source" -> "myPubKey_0".asJson, "treeVersion" -> 0.asJson)
+
+    Seq("/p2sAddress", "/p2shAddress").foreach { suffix =>
+      val request = Post(prefix + suffix, source)
+      request ~> protectedRoute ~> check {
+        status shouldBe StatusCodes.BadRequest
+      }
+      request.addHeader(RawHeader("api_key", "wrong key")) ~> protectedRoute ~> check {
+        status shouldBe StatusCodes.BadRequest
+      }
+      request.addHeader(RawHeader("api_key", apiKey)) ~> protectedRoute ~> check {
+        status shouldBe StatusCodes.OK
+      }
+      // no API key is set for the node
+      request ~> route ~> check {
+        status shouldBe StatusCodes.OK
+      }
     }
   }
 

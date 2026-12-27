@@ -5645,7 +5645,13 @@ paths:
 
   /script/p2sAddress:
     post:
+      security:
+        - {}
+        - ApiKeyAuth: [api_key]
       summary: Create P2SAddress from Sigma source
+      description: >-
+        The source can refer to public keys of the node wallet as `myPubKey_0`, `myPubKey_1` and so on
+        only when the request has the right `api_key` header or no API key is set for the node
       operationId: scriptP2SAddress
       tags:
         - script
@@ -5677,7 +5683,13 @@ paths:
 
   /script/p2shAddress:
     post:
+      security:
+        - {}
+        - ApiKeyAuth: [api_key]
       summary: Create P2SHAddress from Sigma source
+      description: >-
+        The source can refer to public keys of the node wallet as `myPubKey_0`, `myPubKey_1` and so on
+        only when the request has the right `api_key` header or no API key is set for the node
       operationId: scriptP2SHAddress
       tags:
         - script

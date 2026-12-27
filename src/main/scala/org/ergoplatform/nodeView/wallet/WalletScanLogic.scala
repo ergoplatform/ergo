@@ -226,8 +226,11 @@ object WalletScanLogic extends ScorexLogging {
           //check whether payment is triggered (Bloom filter has false positives)
           val paymentsTriggered = trackedBytes.exists(bs => boxScript.sameElements(bs))
 
+          // Add p2pk-wallet if there's a scan enforcing that (a mining reward is added when it is mature)
+          val forced = !miningIncomeTriggered && appsTriggered.exists(_._2 == ScanWalletInteraction.Forced)
+
           val otherIds = prePaymentStatuses.map(_._1).toSet
-          if (paymentsTriggered) {
+          if (paymentsTriggered || forced) {
             Set(PaymentsScanId) ++ otherIds
           } else {
             otherIds

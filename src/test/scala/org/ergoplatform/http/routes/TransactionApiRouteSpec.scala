@@ -21,7 +21,7 @@ import scorex.util.encode.Base16
 import sigmastate.eval.Extensions._
 import sigma.Extensions.ArrayOps
 import sigma.ast.{ByteArrayConstant, EvaluatedValue, SType}
-import org.ergoplatform.settings.Constants.TrueTree
+import org.ergoplatform.settings.Constants.{FalseTree, TrueTree}
 import sigma.Extensions.CollBytesOps
 import sigma.VersionContext
 import sigma.serialization.ErgoTreeSerializer.DefaultSerializer
@@ -206,6 +206,26 @@ class TransactionApiRouteSpec extends AnyFlatSpec
         tx.inputs.map(_.boxId).exists(_.sameElements(inputBox.id)) ||
           tx.outputs.map(_.ergoTree.bytesHex).contains(searchedBox)
       } shouldBe true
+    }
+  }
+
+  it should "return unconfirmed tx by ergoTree of an input created in mempool" in {
+    val otherOutput = new ErgoBoxCandidate(inputBox.value, FalseTree, creationHeight = 0)
+    val spendingTx = ErgoTransaction(IndexedSeq(chainedInput), IndexedSeq(otherOutput))
+    val pool = ErgoMemPool.empty(settings)
+      .put(UnconfirmedTransaction(tx, None))
+      .put(UnconfirmedTransaction(spendingTx, None))
+    class ReadersStub extends Actor {
+      def receive: PartialFunction[Any, Unit] = {
+        case GetReaders => sender() ! Readers(history, utxoState, pool, wallet)
+      }
+    }
+    val poolRoute = TransactionsApiRoute(system.actorOf(Props(new ReadersStub)), nodeViewRef, settings).route
+
+    Post(prefix + "/unconfirmed/byErgoTree", TrueTree.bytesHex) ~> poolRoute ~> check {
+      status shouldBe StatusCodes.OK
+      val ids = responseAs[List[Json]].map(_.hcursor.downField("id").as[String])
+      ids should contain theSameElementsAs List(Right(tx.id), Right(spendingTx.id))
     }
   }
 

@@ -57,8 +57,11 @@ object RocksDBFactory extends ScorexLogging {
         if (!closeAttempted) {
           closeAttempted = true
           try {
-            if (System.getProperty("env") != "test") impl.syncWal()
-            impl.close()
+            try {
+              if (System.getProperty("env") != "test") impl.syncWal()
+            } finally {
+              impl.close() // release the native instance and its LOCK file even if the sync failed
+            }
           } finally {
             open.set(false)
             if (map.get(path).exists(_ eq this)) map.remove(path)

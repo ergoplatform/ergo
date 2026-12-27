@@ -78,32 +78,40 @@ class RocksDBKVStore(protected val db: RegisteredDB) extends KVStoreReader with 
     * `continueScan` no longer holds for the current key.
     */
   def scanFrom(first: K, limit: Int, keyFilter: K => Boolean, continueScan: K => Boolean): Array[(K, V)] = {
-    val ro = new ReadOptions()
-    ro.setSnapshot(db.getSnapshot)
-    val i = db.iterator(ro)
-    val res = scala.collection.mutable.ArrayBuffer.empty[(K, V)]
+    lock.readLock().lock() // close() takes the write lock
     try {
-      i.seek(first)
-      var n = 0
-      var proceed = true
-      while (proceed && n < limit && i.isValid) {
-        val key = i.key()
-        if (continueScan(key)) {
-          if (keyFilter(key)) {
-            res += ((key, i.value()))
-            n += 1
+      // a native call on a closed RocksDB instance aborts the JVM
+      if (!db.open.get()) throw new IllegalStateException(s"Database ${db.path} is closed")
+      val ro = new ReadOptions()
+      ro.setSnapshot(db.getSnapshot)
+      val i = db.iterator(ro)
+      val res = scala.collection.mutable.ArrayBuffer.empty[(K, V)]
+      try {
+        i.seek(first)
+        var n = 0
+        var proceed = true
+        while (proceed && n < limit && i.isValid) {
+          val key = i.key()
+          if (continueScan(key)) {
+            if (keyFilter(key)) {
+              res += ((key, i.value()))
+              n += 1
+            }
+            i.next()
+          } else {
+            proceed = false
           }
-          i.next()
-        } else {
-          proceed = false
         }
+        i.status() // a read error also ends the loop: throw it, don't return a short list
+      } finally {
+        i.close()
+        db.releaseSnapshot(ro.snapshot())
+        ro.close()
       }
+      res.toArray
     } finally {
-      i.close()
-      db.releaseSnapshot(ro.snapshot())
-      ro.close()
+      lock.readLock().unlock()
     }
-    res.toArray
   }
 
 }

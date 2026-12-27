@@ -2,6 +2,7 @@ package org.ergoplatform.db
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
+import scorex.db.{RocksDBFactory, RocksDBKVStore}
 
 class RocksDBKVStoreSpec extends AnyPropSpec with Matchers with DBSpec {
 
@@ -152,6 +153,13 @@ class RocksDBKVStoreSpec extends AnyPropSpec with Matchers with DBSpec {
       // a full scan afterwards must still work and see every entry
       from(store, "A", Int.MaxValue) shouldBe sorted
     }
+  }
+
+  property("scanFrom on a closed store throws") {
+    val store = new RocksDBKVStore(RocksDBFactory.open(createTempDir))
+    store.close()
+    an[IllegalStateException] should be thrownBy
+      store.scanFrom(Array[Byte](1), 1, _ => true, _ => true)
   }
 
 }

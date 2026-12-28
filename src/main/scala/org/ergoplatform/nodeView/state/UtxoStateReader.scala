@@ -152,7 +152,14 @@ trait UtxoStateReader extends ErgoStateReader with UtxoSetSnapshotPersistence {
         "Possible reason - state update is in process."))
     } else {
       ErgoState.stateChanges(txs).flatMap { stateChanges =>
-        persistentProver.avlProver.generateProofForOperations(stateChanges.operations)
+        persistentProver.avlProver.generateProofForOperations(stateChanges.operations).recoverWith { case e =>
+          // operations done before the failed one leave marks on nodes shared with the UTXO set tree, and the next proof
+          // would contain these nodes; a proof for no operations clears the marks
+          Try(persistentProver.avlProver.generateProof()).failed.foreach { t =>
+            log.error("Failed to clear marks on the UTXO set tree after a failed proof", t)
+          }
+          Failure(e)
+        }
       }
     }
   }

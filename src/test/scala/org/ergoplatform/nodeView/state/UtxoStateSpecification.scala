@@ -424,6 +424,27 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues {
     }
   }
 
+  property("proofsForTransactions() failed halfway does not change the next proof") {
+    forAll(boxesHolderGen) { bh =>
+      val us = createUtxoState(bh, parameters)
+      val txs = validTransactionsFromBoxHolder(bh)._1
+      val (proof, digest) = us.proofsForTransactions(txs).get
+
+      // data inputs are looked up first, then boxes are spent in the order of their ids; the absent one is in the middle
+      val absentInput = Input(ADKey @@ Array.fill(32)(127: Byte), emptyProverResult)
+      val failingTx = ErgoTransaction(
+        IndexedSeq(absentInput),
+        bh.boxes.values.map(b => DataInput(b.id)).toIndexedSeq,
+        IndexedSeq(new ErgoBoxCandidate(1000000000L, TrueTree, creationHeight = startHeight)))
+      us.proofsForTransactions(txs :+ failingTx) shouldBe 'failure
+
+      val (nextProof, nextDigest) = us.proofsForTransactions(txs).get
+      nextDigest shouldBe digest
+      nextProof shouldBe proof
+      us.closeStorage()
+    }
+  }
+
   property("proofsForTransactions() does not change state digest") {
     forAll(boxesHolderGen) { bh =>
       val txsFromHolder = validTransactionsFromBoxHolder(bh)._1

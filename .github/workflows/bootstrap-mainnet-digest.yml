@@ -24,7 +24,8 @@ on:
 jobs:
   bootstrap_mainnet_digest_suffix:
     name: NiPoPoW + digest + full-block suffix bootstrap on mainnet
-    runs-on: ubuntu-latest
+    # not ubuntu-latest: sbt-docker 1.11.0 cannot tag images on ubuntu-26.04 (#2959); unpin once a release has sbt-docker#136
+    runs-on: ubuntu-24.04
     # 6 h is the GitHub-hosted runner job limit; observed runtime is minutes.
     timeout-minutes: 360
     steps:

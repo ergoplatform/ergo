@@ -12,7 +12,8 @@ on:
 jobs:
   bootstrap_mainnet:
     name: NiPoPoW + UTXO snapshot bootstrap on mainnet
-    runs-on: ubuntu-latest
+    # not ubuntu-latest: sbt-docker 1.11.0 cannot tag images on ubuntu-26.04 (#2959); unpin once a release has sbt-docker#136
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout current branch (full)
         uses: actions/checkout@v7

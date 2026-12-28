@@ -54,18 +54,25 @@ object IndexedContractTemplateSerializer extends ErgoSerializer[IndexedContractT
 
   def hashTreeTemplate(tree: ErgoTree): ModifierId = {
     try {
-      VersionContext.withVersions(3, 3) {
-        bytesToId(Algos.hash(tree.template))
+      if (tree.isRightParsed) {
+        VersionContext.withVersions(3, 3) {
+          bytesToId(Algos.hash(tree.template))
+        }
+      } else {
+        fallbackKey(tree)
       }
     } catch {
       case _: Throwable =>
         log.error("Can't parse template for: " + tree.bytesHex)
-        // tree bytes hash is the id of the address index, so hash it with a suffix (as for tokens) to get a fake template hash.
-        // The key is internal: no documented route derives it. If a later sigma version can parse such a tree, its key
-        // moves to the normal path above and the row under this key stays.
-        bytesToId(Algos.hash(IndexedErgoAddressSerializer.hashErgoTree(tree) + "template"))
+        fallbackKey(tree)
     }
   }
+
+  // tree bytes hash is the id of the address index, so hash it with a suffix (as for tokens) to get a fake template hash.
+  // The key is internal: no documented route derives it. If a later sigma version can parse such a tree, its key
+  // moves to the normal path above and the row under this key stays.
+  private def fallbackKey(tree: ErgoTree): ModifierId =
+    bytesToId(Algos.hash(IndexedErgoAddressSerializer.hashErgoTree(tree) + "template"))
 
   override def serialize(iCt: IndexedContractTemplate, w: Writer): Unit = {
     w.putBytes(iCt.serializedId)

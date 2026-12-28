@@ -9,7 +9,7 @@ import io.circe.Json
 import io.circe.syntax._
 import org.ergoplatform.ErgoBox.{AdditionalRegisters, NonMandatoryRegisterId, TokenId}
 import org.ergoplatform.http.api.{ApiCodecs, TransactionsApiRoute}
-import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
+import org.ergoplatform.modifiers.mempool.{ErgoTransaction, ErgoTransactionSerializer, UnconfirmedTransaction}
 import org.ergoplatform.nodeView.ErgoReadersHolder.{GetDataFromHistory, GetReaders, Readers}
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
 import org.ergoplatform.settings.RESTApiSettings
@@ -23,6 +23,8 @@ import sigma.Extensions.ArrayOps
 import sigma.ast.{ByteArrayConstant, EvaluatedValue, SType}
 import org.ergoplatform.settings.Constants.TrueTree
 import sigma.Extensions.CollBytesOps
+import sigma.VersionContext
+import sigma.serialization.ErgoTreeSerializer.DefaultSerializer
 
 import java.net.InetSocketAddress
 import scala.concurrent.duration._
@@ -140,6 +142,32 @@ class TransactionApiRouteSpec extends AnyFlatSpec
         status shouldBe StatusCodes.OK
         responseAs[String] shouldEqual chainedTx.id
       }
+  }
+
+  it should "parse v3 transactions from bytes using the protocol script version" in {
+    val ergoTree = VersionContext.withVersions(3, 3) {
+      DefaultSerializer.deserializeErgoTree(
+        Base16.decode("0b15ea02e4dc650cfe020300020008b20e020102020100").get)
+    }
+    val v3Output = new ErgoBoxCandidate(
+      output.value,
+      ergoTree,
+      output.creationHeight,
+      output.additionalTokens,
+      output.additionalRegisters)
+    val v3Tx = tx.copy(outputCandidates = IndexedSeq(v3Output))
+    val txHex = VersionContext.withVersions(3, 3) {
+      Base16.encode(ErgoTransactionSerializer.toBytes(v3Tx))
+    }
+
+    Post(prefix + "/checkBytes", txHex) ~> route ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual v3Tx.id
+    }
+    Post(prefix + "/bytes", txHex) ~> route ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[String] shouldEqual v3Tx.id
+    }
   }
 
   it should "get unconfirmed txs from mempool" in {

@@ -55,6 +55,39 @@ class ParsedExtensionSizeBoundarySpec extends ErgoCorePropertyTest {
     }
   }
 
+  property("extension size does not depend on how the received field count is encoded") {
+    val chain = genChain(2)
+    val context = emptyStateContext.appendFullBlock(chain.head).get
+    val block = chain.last
+    val full = 3 + Extension.FieldValueMaxSize
+    val free = Constants.MaxExtensionSize - 34 - block.extension.fields.map(3 + _._2.length).sum
+    val lengths = Seq.fill(free / full - 1)(full) ++ Seq((free % full + full) / 2,
+      (free % full + full + 1) / 2)
+    val extraFields: Seq[(Array[Byte], Array[Byte])] = lengths.zipWithIndex.flatMap { case (l, i) =>
+      val sizes = if (l > full) Seq(full, l - full) else Seq(l)
+      sizes.zipWithIndex.map { case (size, j) =>
+        Array((0x05 + i / 256 + 2 * j).toByte, (i % 256).toByte) -> Array.fill[Byte](size - 3)(0)
+      }
+    }
+    val committed = powScheme.proveBlock(
+      Some(chain.head.header), block.header.version, block.header.nBits,
+      block.header.stateRoot, block.adProofs.get.proofBytes, block.transactions,
+      block.header.timestamp, ExtensionCandidate(extraFields ++ block.extension.fields),
+      block.header.votes, defaultMinerSecretNumber
+    ).get
+    val canonical = ExtensionSerializer.toBytes(committed.extension)
+    canonical.length shouldBe Constants.MaxExtensionSize
+
+    val padded = (canonical.take(33) :+ (canonical(33) | 0x80).toByte :+ 0.toByte) ++ canonical.drop(34)
+    val parsed = ExtensionSerializer.parseBytes(padded)
+    parsed.id shouldBe committed.header.extensionId
+    ExtensionSerializer.toBytes(parsed).toSeq shouldBe canonical.toSeq
+
+    parsed.size shouldBe canonical.length
+    context.appendFullBlock(committed).isSuccess shouldBe true
+    context.appendFullBlock(committed.copy(extension = parsed)).isSuccess shouldBe true
+  }
+
   property("parser fails rather than truncating a declared extension past its parse cap") {
     val fields: Seq[(Array[Byte], Array[Byte])] = (0 until 16000).map { i =>
       Array((i / 256).toByte, (i % 256).toByte) ->

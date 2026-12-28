@@ -12,12 +12,12 @@ import org.ergoplatform.nodeView.state.ErgoStateReader
 import org.ergoplatform.settings.{CacheSettings, NetworkType}
 import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.ergoplatform.utils.generators.ValidBlocksGenerators.createDigestState
-import org.ergoplatform.wallet.utils.TestFileUtils
+import org.ergoplatform.wallet.utils.FileUtils
 
 import scala.concurrent.duration._
 
 /** A supervised restart must recover the one-time history initialization. */
-class ExtraIndexerRestartSpec extends ErgoCorePropertyTest with TestFileUtils {
+class ExtraIndexerRestartSpec extends ErgoCorePropertyTest with FileUtils {
   import org.ergoplatform.utils.ErgoNodeTestConstants.{settings => baseSettings}
 
   private case object IsInitialized

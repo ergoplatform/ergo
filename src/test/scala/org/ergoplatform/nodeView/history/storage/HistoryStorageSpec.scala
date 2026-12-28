@@ -10,16 +10,14 @@ import org.ergoplatform.nodeView.history.extra.{ExtraIndex, IndexedErgoBox, Stor
 import org.ergoplatform.settings.{Algos, Constants}
 import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.scalacheck.Gen
-import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, bytesToId, idToBytes}
 import sigmastate.helpers.TestingHelpers.testBox
-import scorex.db.{ByteArrayWrapper, LDBFactory, LDBKVStore}
+import scorex.db.{ByteArrayWrapper, RocksDBFactory, RocksDBKVStore}
 import scorex.util.{ModifierId, idToBytes}
 
 import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import org.iq80.leveldb.Options
 import scala.concurrent.duration.DurationInt
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.{Failure, Try}
@@ -160,13 +158,13 @@ class HistoryStorageSpec extends ErgoCorePropertyTest {
     import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators.ergoBoxGenNoProp
 
     val root = Files.createTempDirectory("extra-index-batch-failure")
-    val indexStore = LDBFactory.createKvDb(root.resolve("index").toString)
-    val objectsStore = LDBFactory.createKvDb(root.resolve("objects").toString)
-    val rawExtraDb = LDBFactory.factory.open(root.resolve("extra").toFile, new Options().createIfMissing(true))
+    val indexStore = new RocksDBKVStore(RocksDBFactory.open(new java.io.File(root.resolve("index").toString)))
+    val objectsStore = new RocksDBKVStore(RocksDBFactory.open(new java.io.File(root.resolve("objects").toString)))
+    val rawExtraDb = RocksDBFactory.open(root.resolve("extra").toFile)
     val writeError = new IOException("injected extra batch write failure")
     var failWrite = false
     var batchCount = 0
-    val extraStore = new LDBKVStore(rawExtraDb) {
+    val extraStore = new RocksDBKVStore(rawExtraDb) {
       override def update(keys: Array[Array[Byte]], values: Array[Array[Byte]], remove: Array[Array[Byte]]): Try[Unit] = {
         batchCount += 1
         if (failWrite) Failure(writeError) else super.update(keys, values, remove)
@@ -216,11 +214,10 @@ class HistoryStorageSpec extends ErgoCorePropertyTest {
     @volatile var pauseNextRead = false
     @volatile var observeWrite = false
 
-    val options = new Options().createIfMissing(true)
-    val indexStore = LDBFactory.createKvDb(root.resolve("index").toString)
-    val objectsStore = LDBFactory.createKvDb(root.resolve("objects").toString)
-    val rawExtraDb = LDBFactory.factory.open(root.resolve("extra").toFile, options)
-    val extraStore = new LDBKVStore(rawExtraDb) {
+    val indexStore = new RocksDBKVStore(RocksDBFactory.open(new java.io.File(root.resolve("index").toString)))
+    val objectsStore = new RocksDBKVStore(RocksDBFactory.open(new java.io.File(root.resolve("objects").toString)))
+    val rawExtraDb = RocksDBFactory.open(root.resolve("extra").toFile)
+    val extraStore = new RocksDBKVStore(rawExtraDb) {
       override def get(key: Array[Byte]): Option[Array[Byte]] = {
         val value = super.get(key)
         if (pauseNextRead) {

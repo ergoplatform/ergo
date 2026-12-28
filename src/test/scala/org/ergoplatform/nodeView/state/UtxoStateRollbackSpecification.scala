@@ -6,7 +6,7 @@ import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.ergoplatform.utils.ErgoNodeTestConstants.settings
 import org.ergoplatform.utils.generators.ValidBlocksGenerators.createUtxoState
 import scorex.crypto.authds.ADDigest
-import scorex.crypto.authds.avltree.batch.{BatchAVLProver, InternalProverNode, PersistentBatchAVLProver, ProverNodes, VersionedLDBAVLStorage}
+import scorex.crypto.authds.avltree.batch.{BatchAVLProver, InternalProverNode, PersistentBatchAVLProver, ProverNodes, VersionedRocksDBAVLStorage}
 import scorex.crypto.hash.Digest32
 
 import scala.util.{Success, Try}
@@ -25,7 +25,7 @@ class UtxoStateRollbackSpecification extends ErgoCorePropertyTest {
         } else {
           originalRoot._1.asInstanceOf[InternalProverNode[Digest32]].left -> originalRoot._2
         }
-        val recoveredStorage = new VersionedLDBAVLStorage(original.store) {
+        val recoveredStorage = new VersionedRocksDBAVLStorage(original.store) {
           override def rollback(version: ADDigest): Try[(ProverNodes[Digest32], Int)] = {
             version shouldEqual expected
             Success(recovered)
@@ -34,7 +34,7 @@ class UtxoStateRollbackSpecification extends ErgoCorePropertyTest {
         // Exercise the dependency's real rollback, which installs the storage result.
         val prover = new PersistentBatchAVLProver[Digest32, HF] {
           override var avlProver: BatchAVLProver[Digest32, HF] = originalProver
-          override val storage: VersionedLDBAVLStorage = recoveredStorage
+          override val storage: VersionedRocksDBAVLStorage = recoveredStorage
         }
         val state = new UtxoState(prover, original.version, original.store, settings)
 

@@ -10,7 +10,7 @@ import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.{
 import org.ergoplatform.nodeView.state.{BoxHolder, UtxoState}
 import org.ergoplatform.settings.{Algos, Constants, ErgoSettings}
 import org.ergoplatform.utils.ErgoNodeTestConstants
-import org.ergoplatform.wallet.utils.TestFileUtils
+import org.ergoplatform.wallet.utils.FileUtils
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scorex.util.bytesToId
@@ -24,7 +24,7 @@ import scala.util.Try
   * proposed pool no longer supplies inputs that were available at validation.
   * Fixtures use real UTXO validation and admit every ancestor through process().
   */
-class ErgoMemPoolInputProvidersSpec extends AnyFlatSpec with Matchers with TestFileUtils {
+class ErgoMemPoolInputProvidersSpec extends AnyFlatSpec with Matchers with FileUtils {
 
   private val BOX_VALUE: Long = 10L * CoinsInOneErgo
   private val LOW_FEE: Long   = 1000000L

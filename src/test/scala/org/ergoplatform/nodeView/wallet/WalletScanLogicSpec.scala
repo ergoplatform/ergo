@@ -10,8 +10,7 @@ import org.ergoplatform.wallet.Constants
 import org.ergoplatform.wallet.Constants.ScanId
 import org.ergoplatform.{ErgoBox, ErgoBoxCandidate, Input}
 import org.scalacheck.Gen
-import org.iq80.leveldb.Options
-import scorex.db.{LDBFactory, LDBKVStore}
+import scorex.db.{RocksDBFactory, RocksDBKVStore}
 import sigma.Colls
 import sigma.ast.{ByteArrayConstant, ErgoTree, IntConstant, LongConstant}
 import org.ergoplatform.settings.Constants.{FalseTree, TrueTree}
@@ -286,7 +285,6 @@ class WalletScanLogicSpec extends ErgoCorePropertyTest with DBSpec with WalletTe
 
   property("persisted Long equality scan classifies future outputs after reopen") {
     val directory = createTempDir
-    val options = new Options().createIfMissing(true)
     val marker = ByteArrayConstant(Array[Byte](7, 6, 5))
     val longRequest = ScanRequest("Long R4", EqualsScanningPredicate(ErgoBox.R4, LongConstant(42L)),
       Some(ScanWalletInteraction.Off), None)
@@ -294,12 +292,12 @@ class WalletScanLogicSpec extends ErgoCorePropertyTest with DBSpec with WalletTe
       Some(ScanWalletInteraction.Off), None)
 
     try {
-      val original = new WalletStorage(new LDBKVStore(LDBFactory.factory.open(directory, options)), s)
+      val original = new WalletStorage(new RocksDBKVStore(RocksDBFactory.open(directory)), s)
       val (longScan, byteScan) = try {
         original.addScan(longRequest).get -> original.addScan(byteRequest).get
       } finally original.close()
 
-      val reopened = new WalletStorage(new LDBKVStore(LDBFactory.factory.open(directory, options)), s)
+      val reopened = new WalletStorage(new RocksDBKVStore(RocksDBFactory.open(directory)), s)
       try {
         val scansById = reopened.allScans.map(scan => scan.scanId -> scan).toMap
         scansById.keySet shouldBe Set(longScan.scanId, byteScan.scanId)

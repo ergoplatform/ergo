@@ -13,7 +13,7 @@ import org.ergoplatform.nodeView.state._
 import org.ergoplatform.settings._
 import org.ergoplatform.wallet.utils.FileUtils
 import scorex.util.{ModifierId, bytesToId}
-import scorex.db.LDBFactory
+import scorex.db.{RocksDBFactory, RocksDBKVStore}
 
 import java.io.File
 import java.nio.ByteBuffer
@@ -192,7 +192,6 @@ class ExtraIndexerTestActor(test: ExtraIndexerSpecification,
   def createDB(blockCount: Int): Unit = {
     if(stateOpt.isEmpty) {
       dir = createTempDir
-      dir.mkdirs()
 
       dbSettings = ErgoSettings(dir.getAbsolutePath, NetworkType.TestNet, test.initSettings.chainSettings,
         nodeSettings, test.initSettings.scorexSettings, test.initSettings.walletSettings, test.initSettings.cacheSettings)
@@ -200,9 +199,9 @@ class ExtraIndexerTestActor(test: ExtraIndexerSpecification,
       val initialHistory = ErgoHistory.readOrGenerate(dbSettings)(null)
       initialHistory.closeStorage()
       val store = new HistoryStorage(
-        LDBFactory.createKvDb(s"${dir.getAbsolutePath}/history/index"),
-        LDBFactory.createKvDb(s"${dir.getAbsolutePath}/history/objects"),
-        LDBFactory.createKvDb(s"${dir.getAbsolutePath}/history/extra"),
+        new RocksDBKVStore(RocksDBFactory.open(new java.io.File(s"${dir.getAbsolutePath}/history/index"))),
+        new RocksDBKVStore(RocksDBFactory.open(new java.io.File(s"${dir.getAbsolutePath}/history/objects"))),
+        new RocksDBKVStore(RocksDBFactory.open(new java.io.File(s"${dir.getAbsolutePath}/history/extra"))),
         dbSettings.cacheSettings
       ) {
         override def insertExtraTry(entries: Array[(Array[Byte], Array[Byte])], objects: Array[ExtraIndex],

@@ -32,7 +32,7 @@ import scala.concurrent.duration._
 import scala.util.{Failure, Success, Try}
 import scorex.crypto.authds.avltree.batch.PersistentBatchAVLProver
 import scorex.crypto.hash.Digest32
-import scorex.db.LDBVersionedStore
+import scorex.db.RocksDBVersionedStore
 import scorex.core.network.NetworkController.ReceivableMessages.SendToNetwork
 import scorex.util.ModifierId
 import java.util.UUID
@@ -477,7 +477,7 @@ class MempoolCleanupSpec extends AnyFlatSpec with Matchers with NodeViewTestOps 
     }
     override def isUtxoSnapshotApplied: Boolean = snapshotInstalled
     override def onUtxoSnapshotApplied(height: Int): Unit = snapshotInstalled = true
-    override def createPersistentProver(store: LDBVersionedStore, history: ErgoHistoryReader,
+    override def createPersistentProver(store: RocksDBVersionedStore, history: ErgoHistoryReader,
                                         height: Int, blockId: ModifierId)
       : Try[PersistentBatchAVLProver[Digest32, Algos.HF]] = {
       snapshotAttempts += 1

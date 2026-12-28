@@ -13,7 +13,7 @@ import org.ergoplatform.utils.ErgoTestHelpers
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scorex.crypto.authds.{ADKey, ADDigest}
-import scorex.db.LDBVersionedStore
+import scorex.db.RocksDBVersionedStore
 
 import scala.util.Try
 
@@ -205,10 +205,10 @@ class MempoolWeightSpec extends AnyFlatSpec
   // Exercise process/RBF policy without claiming UTXO, script or node validation.
   private final class PolicyOnlyState extends ErgoState[PolicyOnlyState] {
     private def unsupported: Nothing = throw new UnsupportedOperationException("No state operations in this fixture")
-    private def unsupportedStore: LDBVersionedStore = unsupported
+    private def unsupportedStore: RocksDBVersionedStore = unsupported
     override def rootDigest: ADDigest = unsupported
     override def version: VersionTag = unsupported
-    override lazy val store: LDBVersionedStore = unsupportedStore
+    override lazy val store: RocksDBVersionedStore = unsupportedStore
     override protected def ergoSettings: ErgoSettings = rbfSettings
     override def applyModifier(mod: BlockSection, estimatedTip: Option[Int])
                               (generate: LocallyGeneratedModifier => Unit): Try[PolicyOnlyState] = unsupported

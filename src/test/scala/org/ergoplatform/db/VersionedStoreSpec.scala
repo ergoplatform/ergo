@@ -5,10 +5,10 @@ import java.io.File
 import org.ergoplatform.settings.Algos.HF
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
-import scorex.crypto.authds.avltree.batch.{BatchAVLProver, Insert, PersistentBatchAVLProver, VersionedLDBAVLStorage}
+import scorex.crypto.authds.avltree.batch.{BatchAVLProver, Insert, PersistentBatchAVLProver, VersionedRocksDBAVLStorage}
 import scorex.crypto.authds.{ADKey, ADValue}
 import scorex.crypto.hash.Digest32
-import scorex.db.LDBVersionedStore
+import scorex.db.RocksDBVersionedStore
 import scorex.utils.Random
 
 class VersionedStoreSpec extends AnyPropSpec with Matchers with DBSpec {
@@ -102,16 +102,16 @@ class VersionedStoreSpec extends AnyPropSpec with Matchers with DBSpec {
   private def written(prefix: String, n: Int): Seq[Written] =
     (1 to n).map(i => Written(versionId(s"$prefix$i"), byteString(s"value$i")))
 
-  private def writeVersions(store: LDBVersionedStore, versions: Seq[Written]): Unit =
+  private def writeVersions(store: RocksDBVersionedStore, versions: Seq[Written]): Unit =
     versions.foreach(w => store.update(w.id, Seq.empty, Seq(keyA -> w.value)).get)
 
   // a prover created as UtxoState.create creates it: PersistentBatchAVLProver.create requires
   // storage.version == avlProver.digest
   private def withProverAt[T](dir: File, keepVersions: Int)
-                             (body: (LDBVersionedStore, PersistentBatchAVLProver[Digest32, HF]) => T): T =
+                             (body: (RocksDBVersionedStore, PersistentBatchAVLProver[Digest32, HF]) => T): T =
     withVersionedStore(keepVersions, dir) { store =>
       val bp = new BatchAVLProver[Digest32, HF](keyLength = 32, valueLengthOpt = None)
-      body(store, PersistentBatchAVLProver.create(bp, new VersionedLDBAVLStorage(store)).get)
+      body(store, PersistentBatchAVLProver.create(bp, new VersionedRocksDBAVLStorage(store)).get)
     }
 
   private def insertRandom(prover: PersistentBatchAVLProver[Digest32, HF], n: Int): Unit =

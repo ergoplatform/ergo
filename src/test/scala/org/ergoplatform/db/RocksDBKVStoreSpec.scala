@@ -2,8 +2,9 @@ package org.ergoplatform.db
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
+import scorex.db.{RocksDBFactory, RocksDBKVStore}
 
-class LDBKVStoreSpec extends AnyPropSpec with Matchers with DBSpec {
+class RocksDBKVStoreSpec extends AnyPropSpec with Matchers with DBSpec {
 
   property("put/get/getAll/delete") {
     withStore { store =>
@@ -51,14 +52,14 @@ class LDBKVStoreSpec extends AnyPropSpec with Matchers with DBSpec {
   private def entryOrder(e: (Array[Byte], Array[Byte])): String = keyOrder(e._1)
 
   /** Hex-encoded entry whose key is at or after `from`, in store order. */
-  private def from(store: scorex.db.LDBKVStore,
+  private def from(store: scorex.db.RocksDBKVStore,
                    fromKey: String,
                    limit: Int): Seq[String] =
     store.scanFrom(byteString(fromKey), limit, _ => true, _ => true)
       .map(e => s"${keyOrder(e._1)}->${keyOrder(e._2)}")
 
   /** Insert `entries` (in arbitrary order) and return them in store key order. */
-  private def seed(store: scorex.db.LDBKVStore,
+  private def seed(store: scorex.db.RocksDBKVStore,
                    entries: Seq[(Array[Byte], Array[Byte])]): Seq[String] = {
     store.update(entries.map(_._1).toArray, entries.map(_._2).toArray, Array.empty).get
     entries.sortBy(entryOrder).map(e => s"${keyOrder(e._1)}->${keyOrder(e._2)}")
@@ -154,25 +155,11 @@ class LDBKVStoreSpec extends AnyPropSpec with Matchers with DBSpec {
     }
   }
 
-  property("last key in range") {
-    withStore { store =>
-      val valueA = (byteString("A"), byteString("1"))
-      val valueB = (byteString("B"), byteString("2"))
-      val valueC = (byteString("C"), byteString("1"))
-      val valueD = (byteString("D"), byteString("2"))
-      val valueE = (byteString("E"), byteString("3"))
-      val valueF = (byteString("F"), byteString("4"))
-
-      val values = Array(valueA, valueB, valueC, valueD, valueE, valueF)
-      store.insert(values.map(_._1), values.map(_._2)).get
-
-      store.lastKeyInRange(valueA._1, valueC._1).get.toSeq shouldBe valueC._1.toSeq
-      store.lastKeyInRange(valueD._1, valueF._1).get.toSeq shouldBe valueF._1.toSeq
-      store.lastKeyInRange(valueF._1, byteString32("Z")).get.toSeq shouldBe valueF._1.toSeq
-      store.lastKeyInRange(Array(10: Byte), valueA._1).get.toSeq shouldBe valueA._1.toSeq
-
-      store.lastKeyInRange(Array(10: Byte), Array(11: Byte)).isDefined shouldBe false
-    }
+  property("scanFrom on a closed store throws") {
+    val store = new RocksDBKVStore(RocksDBFactory.open(createTempDir))
+    store.close()
+    an[IllegalStateException] should be thrownBy
+      store.scanFrom(Array[Byte](1), 1, _ => true, _ => true)
   }
 
 }

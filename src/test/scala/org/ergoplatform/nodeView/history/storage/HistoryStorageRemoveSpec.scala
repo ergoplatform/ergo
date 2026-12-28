@@ -6,7 +6,7 @@ import org.ergoplatform.settings.{CacheSettings, HistoryCacheSettings}
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.propspec.AnyPropSpec
 import scorex.crypto.authds.SerializedAdProof
-import scorex.db.{ByteArrayWrapper, LDBKVStore}
+import scorex.db.{ByteArrayWrapper, RocksDBKVStore}
 import scorex.util.{bytesToId, idToBytes}
 
 import scala.collection.mutable
@@ -91,7 +91,7 @@ class HistoryStorageRemoveSpec extends AnyPropSpec with Matchers {
                              indexKey: ByteArrayWrapper,
                              indexValue: Array[Byte])
 
-  private class DeterministicStore(removeResult: Try[Unit]) extends LDBKVStore(null) {
+  private class DeterministicStore(removeResult: Try[Unit]) extends RocksDBKVStore(null) {
     private val rows = mutable.Map.empty[ByteArrayWrapper, Array[Byte]]
 
     var getCalls: Int = 0

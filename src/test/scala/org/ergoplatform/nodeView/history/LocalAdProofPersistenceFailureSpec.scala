@@ -21,14 +21,14 @@ import org.ergoplatform.nodeView.state.{StateType, UtxoState}
 import org.ergoplatform.settings.{ErgoSettings, NetworkType}
 import org.ergoplatform.utils.{ErgoCorePropertyTest, NodeViewTestConfig}
 import org.ergoplatform.utils.generators.ValidBlocksGenerators.{createUtxoState, validFullBlock}
-import org.ergoplatform.wallet.utils.TestFileUtils
+import org.ergoplatform.wallet.utils.FileUtils
 
 import scala.concurrent.duration._
 import scala.util.{Failure, Try}
 import scala.util.control.NonFatal
 
 /** A failed local ADProof write must not be reported as a stored, servable modifier. */
-class LocalAdProofPersistenceFailureSpec extends ErgoCorePropertyTest with TestFileUtils {
+class LocalAdProofPersistenceFailureSpec extends ErgoCorePropertyTest with FileUtils {
 
   private class FailOneProofWrite(holderSettings: ErgoSettings,
                                   failNext: AtomicBoolean,

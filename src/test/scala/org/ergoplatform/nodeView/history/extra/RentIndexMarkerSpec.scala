@@ -5,7 +5,7 @@ import org.ergoplatform.nodeView.history.extra.ExtraIndexer.{RentIndexEnabledByt
 import org.ergoplatform.nodeView.history.storage.HistoryStorage
 import org.ergoplatform.settings.{Algos, ErgoSettings}
 import org.ergoplatform.utils.ErgoCorePropertyTest
-import org.ergoplatform.wallet.utils.TestFileUtils
+import org.ergoplatform.wallet.utils.FileUtils
 import scorex.util.bytesToId
 
 /**
@@ -14,7 +14,7 @@ import scorex.util.bytesToId
   * transition (blocks indexed while the flag was off have no rent rows) and must keep
   * it on an on -> off transition.
   */
-class RentIndexMarkerSpec extends ErgoCorePropertyTest with TestFileUtils {
+class RentIndexMarkerSpec extends ErgoCorePropertyTest with FileUtils {
   import org.ergoplatform.utils.ErgoNodeTestConstants.{settings => baseSettings}
 
   private val probeKey: Array[Byte] = Algos.hash("probe row")

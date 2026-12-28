@@ -12,6 +12,7 @@ import org.ergoplatform.http.api.{ApiCodecs, ApiExtraCodecs, ApiRequestsCodecs, 
 import org.ergoplatform.modifiers.mempool.ErgoTransaction
 import org.ergoplatform.nodeView.ErgoReadersHolder.GetReaders
 import org.ergoplatform.nodeView.wallet.ErgoWalletActorMessages.UpdateChangeAddress
+import org.ergoplatform.nodeView.wallet.ErgoWalletServiceUtils
 import org.ergoplatform.nodeView.wallet.ErgoWalletService.{
   ChangeAddressNotOwned,
   ChangeAddressValidationException,
@@ -25,7 +26,8 @@ import org.ergoplatform.nodeView.wallet.{
 }
 import org.ergoplatform.settings.{Args, ErgoSettings, ErgoSettingsReader}
 import org.ergoplatform.utils.Stubs
-import org.ergoplatform.{ErgoAddress, Pay2SAddress}
+import org.ergoplatform.{ErgoAddress, ErgoBox, Pay2SAddress}
+import org.ergoplatform.wallet.boxes.ErgoBoxSerializer
 import org.ergoplatform.wallet.{Constants => WalletConstants}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -35,6 +37,10 @@ import scala.concurrent.duration._
 import akka.http.scaladsl.server.MissingQueryParamRejection
 import org.ergoplatform.settings.Constants.FalseTree
 import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators
+import scorex.util.ModifierId
+import scorex.util.encode.Base16
+import sigma.{Colls, VersionContext}
+import sigma.serialization.ErgoTreeSerializer.DefaultSerializer
 
 class WalletApiRouteSpec extends AnyFlatSpec
   with Matchers
@@ -384,6 +390,29 @@ class WalletApiRouteSpec extends AnyFlatSpec
 
     Get(prefix + "/transactionsByScanId/32768") ~> sealedRoute ~> check {
       status shouldBe StatusCodes.BadRequest
+    }
+  }
+
+  it should "parse raw boxes with maximum supported versions" in {
+    val ergoTree = VersionContext.withVersions(3, 3) {
+      DefaultSerializer.deserializeErgoTree(
+        Base16.decode("0b15ea02e4dc650cfe020300020008b20e020102020100").get)
+    }
+    val box = new ErgoBox(
+      1000000L,
+      ergoTree,
+      Colls.emptyColl,
+      Map.empty,
+      ModifierId @@ ("00" * 32),
+      0.toShort,
+      0)
+    val boxHex = VersionContext.withVersions(3, 3) {
+      Base16.encode(ErgoBoxSerializer.toBytes(box))
+    }
+
+    VersionContext.withVersions(1, 1) {
+      val parsed = ErgoWalletServiceUtils.stringsToBoxesTry(Seq(boxHex)).head.get
+      parsed.ergoTree.isRightParsed shouldBe true
     }
   }
 

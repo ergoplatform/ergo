@@ -7,26 +7,28 @@ import org.ergoplatform.mining._
 import org.ergoplatform.modifiers.ErgoFullBlock
 import org.ergoplatform.modifiers.history.extension.Extension
 import org.ergoplatform.modifiers.history.header.Header
-import org.ergoplatform.modifiers.history.{ADProofs, BlockTransactions}
+import org.ergoplatform.modifiers.history.{ADProofs, BlockTransactions, BlockTransactionsSerializer}
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnsignedErgoTransaction}
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils._
 import org.ergoplatform.modifiers.transaction.TooHighCostError
-import org.ergoplatform.core.idToVersion
+import org.ergoplatform.core.{idToVersion, versionToBytes}
 import org.ergoplatform.nodeView.ErgoNodeViewHolder
 import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
+import org.ergoplatform.settings.Devnet60LaunchParameters
 import org.ergoplatform.settings.Constants.FalseTree
 import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators._
-import org.ergoplatform.utils.{ErgoCorePropertyTest, RandomWrapper}
+import org.ergoplatform.utils.{ErgoCompilerHelpers, ErgoCorePropertyTest, RandomWrapper}
 import org.scalatest.OptionValues
 import scorex.crypto.authds.ADKey
 import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, bytesToId}
 import scorex.util.encode.Base16
-import sigma.ast.{ByteArrayConstant, ErgoTree}
+import sigma.VersionContext
+import sigma.ast.{ByteArrayConstant, ConcreteCollection, ErgoTree, IntConstant, SLong, Upcast}
 import sigma.data.ProveDlog
 import sigma.interpreter.ProverResult
 import sigmastate.crypto.DLogProtocol.DLogProverInput
-import sigma.ast.{ByteArrayConstant, ErgoTree}
+import sigma.ast.{ByteArrayConstant, ConcreteCollection, ErgoTree, IntConstant, SLong, Upcast}
 import sigma.data.ProveDlog
 import sigmastate.crypto.DLogProtocol.DLogProverInput
 import sigma.interpreter.ProverResult
@@ -37,7 +39,7 @@ import scala.concurrent.duration.Duration
 import scala.concurrent.{Await, ExecutionContext, ExecutionContextExecutor, Future}
 import scala.util.Try
 
-class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues {
+class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues with ErgoCompilerHelpers {
   import org.ergoplatform.utils.ErgoNodeTestConstants._
   import org.ergoplatform.utils.ErgoCoreTestConstants._
   import org.ergoplatform.utils.generators.ErgoCoreTransactionGenerators._
@@ -45,6 +47,77 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues {
   import org.ergoplatform.utils.generators.ValidBlocksGenerators._
 
   private val emptyModifierId: ModifierId = bytesToId(Array.fill(32)(0.toByte))
+
+  property("v4 blocks keep their version context after restart") {
+    val fundingBox = new ErgoBoxCandidate(1000000000L, TrueTree, 0)
+      .toBox(bytesToId(Array.fill(32)(0.toByte)), 0)
+    val dir = createTempDir
+    val initialState = UtxoState.fromBoxHolder(
+      BoxHolder(Seq(fundingBox)), None, dir, settings, Devnet60LaunchParameters)
+    val ergoTree = compileSourceV6("sigmaProp(Global.serialize(2).size > 0)", treeVersion = 3)
+    val tx1 = validTransactionFromBoxes(IndexedSeq(fundingBox), outputsProposition = ergoTree)
+    val block1 = validFullBlock(
+      None, initialState, Seq(tx1), blockVersion = Header.Interpreter60Version)
+
+    def parseBlockTransactions(block: ErgoFullBlock): ErgoFullBlock = {
+      val parsed = VersionContext.withVersions(1, 1) {
+        BlockTransactionsSerializer.parseBytes(
+          BlockTransactionsSerializer.toBytes(block.blockTransactions))
+      }
+      block.copy(blockTransactions = parsed)
+    }
+
+    val afterBlock1 = initialState.applyModifier(parseBlockTransactions(block1), None)(_ => ()).get
+    afterBlock1.closeStorage()
+
+    val restarted = UtxoState.create(dir, settings)
+    val digestDir = createTempDir
+    val digest = DigestState.recover(
+      restarted.version, restarted.rootDigest, restarted.stateContext, digestDir, settings).get
+    try {
+      val tx2 = validTransactionFromBoxes(tx1.outputs, outputsProposition = TrueTree)
+      val block2 = validFullBlock(
+        Some(block1), restarted, Seq(tx2), blockVersion = Header.Interpreter60Version)
+      val parsedBlock2 = parseBlockTransactions(block2)
+
+      VersionContext.withVersions(1, 1) {
+        restarted.applyModifier(parsedBlock2, None)(_ => ()).isSuccess shouldBe true
+        digest.applyModifier(parsedBlock2, None)(_ => ()).isSuccess shouldBe true
+      }
+    } finally {
+      restarted.closeStorage()
+      digest.close()
+    }
+  }
+
+  property("v4 block application preserves state root with upcast registers") {
+    val fundingBox = new ErgoBoxCandidate(1000000000L, TrueTree, 0)
+      .toBox(bytesToId(Array.fill(32)(0.toByte)), 0)
+    val state = UtxoState.fromBoxHolder(
+      BoxHolder(Seq(fundingBox)), None, createTempDir, settings, Devnet60LaunchParameters)
+    try {
+      val tx = validTransactionFromBoxes(IndexedSeq(fundingBox), outputsProposition = TrueTree)
+      val upcastRegister = ConcreteCollection(Array(Upcast(IntConstant(1), SLong)), SLong)
+      val outputWithRegister = tx.outputCandidates.map { output =>
+        new ErgoBoxCandidate(
+          output.value,
+          output.ergoTree,
+          output.creationHeight,
+          output.additionalTokens,
+          Map(R4 -> upcastRegister))
+      }.toIndexedSeq
+      val txWithRegister = tx.copy(outputCandidates = outputWithRegister)
+      val block = validFullBlock(
+        None, state, Seq(txWithRegister), blockVersion = Header.Interpreter60Version)
+
+      val applied = VersionContext.withVersions(1, 1) {
+        state.applyModifier(block, None)(_ => ()).get
+      }
+      applied.version shouldEqual block.id
+    } finally {
+      state.closeStorage()
+    }
+  }
 
   property("Founders box workflow") {
     var (us, bh) = createUtxoState(settings)
@@ -623,6 +696,26 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues {
       .get
 
     ErgoNodeViewHolder.extractFailedTxId(error) shouldBe Some(invalidTx.id)
+  }
+
+  property("rollbackTo() fails when target version was pruned past keepVersions") {
+    val keepOneSettings = settings.copy(
+      nodeSettings = settings.nodeSettings.copy(keepVersions = 1)
+    )
+    val (us, bh) = createUtxoState(keepOneSettings)
+    val genesis = validFullBlock(parentOpt = None, us, bh)
+    val wusAfterGenesis = WrappedUtxoState(us, bh, keepOneSettings).applyModifier(genesis)(_ => ()).get
+    val block1 = validFullBlock(Some(genesis), wusAfterGenesis)
+    val wusAfterBlock1 = wusAfterGenesis.applyModifier(block1)(_ => ()).get
+    val block2 = validFullBlock(Some(block1), wusAfterBlock1)
+    val stateAfterBlock2 = wusAfterBlock1.applyModifier(block2)(_ => ()).get
+    val genesisVersion = idToVersion(genesis.id)
+
+    stateAfterBlock2.rollbackVersions.toSeq should not contain genesisVersion
+    stateAfterBlock2.store.get(versionToBytes(genesisVersion)) shouldBe defined
+    stateAfterBlock2.rollbackTo(genesisVersion) shouldBe 'failure
+    stateAfterBlock2.rootDigest shouldEqual block2.header.stateRoot
+    us.closeStorage()
   }
 
   private def genExtension(header: Header, sc: ErgoStateContext): Extension = {

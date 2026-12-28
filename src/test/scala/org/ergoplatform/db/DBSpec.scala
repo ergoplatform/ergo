@@ -1,6 +1,7 @@
 package org.ergoplatform.db
 
 import akka.util.ByteString
+import java.io.File
 import org.ergoplatform.settings.Algos
 import org.ergoplatform.wallet.utils.FileUtils
 import scorex.db.RocksDBFactory.RegisteredDB
@@ -14,6 +15,10 @@ trait DBSpec extends FileUtils {
 
   implicit class KeyValueOps(xs: Seq[(Array[Byte], Array[Byte])]) {
     def toBs: Seq[(ByteString, ByteString)] = xs.map(x => ByteString(x._1) -> ByteString(x._2))
+  }
+
+  implicit class ArrayPairsOps(xs: Array[(Array[Byte], Array[Byte])]) {
+    def toBs: Seq[(ByteString, ByteString)] = xs.toSeq.toBs
   }
 
   protected def byteString(s: String): Array[Byte] = s.getBytes("UTF-8")
@@ -30,8 +35,8 @@ trait DBSpec extends FileUtils {
   protected def withStore[T](body: RocksDBKVStore => T): T =
     withDb { db: RegisteredDB => body(new RocksDBKVStore(db)) }
 
-  protected def withVersionedStore[T](keepVersions: Int)(body: RocksDBVersionedStore => T): T = {
-    val db = new RocksDBVersionedStore(createTempDir, keepVersions)
+  protected def withVersionedStore[T](keepVersions: Int, dir: File = createTempDir)(body: RocksDBVersionedStore => T): T = {
+    val db = new RocksDBVersionedStore(dir, keepVersions)
     try body(db) finally db.close()
   }
 

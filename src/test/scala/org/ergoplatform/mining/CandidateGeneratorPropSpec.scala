@@ -395,34 +395,43 @@ class CandidateGeneratorPropSpec extends ErgoCorePropertyTest {
 
     val inputs = Seq(box(0, tokens1), box(1, tokens2), box(2, Seq.empty))
     val us     = createUtxoState(BoxHolder(inputs), parameters)
-    val height = us.stateContext.currentHeight
-    def feeBox(b: ErgoBox): ErgoBoxCandidate = new ErgoBoxCandidate(b.value, feeProp, height, b.additionalTokens)
-    val txWithTokensInFees = spend(inputs(0), inputs(1))(feeBox(inputs(0)), feeBox(inputs(1)))
-    val independentTx      = spend(inputs(2))(feeBox(inputs(2)))
+    try {
+      val height = us.stateContext.currentHeight
+      def feeBox(b: ErgoBox): ErgoBoxCandidate = new ErgoBoxCandidate(b.value, feeProp, height, b.additionalTokens)
+      val txWithTokensInFees = spend(inputs(0), inputs(1))(feeBox(inputs(0)), feeBox(inputs(1)))
+      val independentTx      = spend(inputs(2))(feeBox(inputs(2)))
 
-    val upcomingContext = us.stateContext.upcoming(
-      defaultMinerPkPoint,
-      defaultTimestamp,
-      defaultNBits,
-      defaultVotes,
-      emptyVSUpdate,
-      defaultVersion
-    )
+      val upcomingContext = us.stateContext.upcoming(
+        defaultMinerPkPoint,
+        defaultTimestamp,
+        defaultNBits,
+        defaultVotes,
+        emptyVSUpdate,
+        defaultVersion
+      )
 
-    val (collected, invalid) = CandidateGenerator.collectTxs(
-      defaultMinerPk,
-      parameters.maxBlockCost,
-      parameters.maxBlockSize,
-      us,
-      upcomingContext,
-      Seq(txWithTokensInFees, independentTx)
-    )
+      val (collected, invalid) = CandidateGenerator.collectTxs(
+        defaultMinerPk,
+        parameters.maxBlockCost,
+        parameters.maxBlockSize,
+        us,
+        upcomingContext,
+        Seq(txWithTokensInFees, independentTx)
+      )
 
-    invalid shouldBe empty
-    collected.dropRight(1) shouldBe Seq(txWithTokensInFees, independentTx)
-    val feeTx = collected.last
-    feeTx.outputs.map(_.value) shouldBe Seq(inputs.map(_.value).sum)
-    us.applyModifier(validFullBlock(None, us, collected), None)(_ => ()) shouldBe 'success
+      invalid shouldBe empty
+      collected.dropRight(1) shouldBe Seq(txWithTokensInFees, independentTx)
+      val feeTx = collected.last
+      feeTx.outputs.map(_.value) shouldBe Seq(inputs.map(_.value).sum)
+      val keptTokens = feeTx.outputs.head.additionalTokens.toArray.toSeq
+      keptTokens.length shouldBe 90
+      keptTokens.distinct.length shouldBe 90
+      keptTokens.forall(tokens.contains) shouldBe true
+      feeTx.outputs.head.bytes.length should be <= ErgoBox.MaxBoxSize
+      us.applyModifier(validFullBlock(None, us, collected), None)(_ => ()) shouldBe 'success
+    } finally {
+      us.closeStorage()
+    }
   }
 
   property("excludeAppliedTxs filters transactions of the applied best block only") {

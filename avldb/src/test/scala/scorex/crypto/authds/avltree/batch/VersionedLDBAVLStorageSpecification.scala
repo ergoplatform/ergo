@@ -247,6 +247,57 @@ class VersionedLDBAVLStorageSpecification
     store.get(addInfo2._1) shouldBe None
   }
 
+  def prepareUpdateTest(createStore: Int => LDBVersionedStore): Unit = {
+    // previous versions are not kept
+    val stores = Seq.fill(2)(createStore(0))
+    val storages = stores.map(createVersionedStorage)
+    val provers = storages.map(storage => createPersistentProver(storage))
+
+    def content(store: LDBVersionedStore): Seq[(String, String)] = {
+      val records = Seq.newBuilder[(String, String)]
+      store.processAll { case (k, v) => records += Base16.encode(k) -> Base16.encode(v) }
+      records.result()
+    }
+
+    var keys = IndexedSeq.empty[ADKey]
+
+    def performOperations(provers: Seq[PERSISTENT_PROVER]): Unit = {
+      val (removed, left) = scala.util.Random.shuffle(keys).splitAt(keys.size / 4)
+      val added = IndexedSeq.fill(20)(ADKey @@ RandomBytes.randomBytes(KL))
+      val operations = removed.map(k => Remove(k)) ++ added.map(k => Insert(k, ADValue @@ RandomBytes.randomBytes(VL)))
+      operations.foreach(op => provers.foreach(_.performOneOperation(op).get))
+      keys = left ++ added
+    }
+
+    (1 to 20).foreach { _ =>
+      val addInfo = Seq(RandomBytes.randomBytes(32) -> RandomBytes.randomBytes(8))
+      performOperations(provers)
+
+      // the first storage is updated before proof generation, the second one after it
+      val proof = provers.head.generateProofAndUpdateStorage(addInfo)
+
+      val contentBefore = content(stores.last)
+      val write = storages.last.prepareUpdate(provers.last.prover(), addInfo)
+      provers.last.prover().generateProof() shouldEqual proof
+      content(stores.last) shouldEqual contentBefore
+      write().get
+
+      provers.last.digest shouldEqual provers.head.digest
+      content(stores.last) shouldEqual content(stores.head)
+    }
+
+    // a prepared update can be dropped, the last version is still in the database then
+    val digest = provers.last.digest
+    performOperations(provers.tail)
+    storages.last.prepareUpdate(provers.last.prover(), Nil)
+    provers.last.prover().generateProof()
+    provers.last.digest should not equal digest
+    provers.last.rollback(digest).get
+    provers.last.digest shouldEqual digest
+    provers.last.checkTree(true)
+    content(stores.last) shouldEqual content(stores.head)
+  }
+
   def removeFromLargerSetSingleRandomElementTest(createStore: Int => LDBVersionedStore): Unit = {
     val minSetSize = 10000
     val maxSetSize = 200000
@@ -341,6 +392,10 @@ class VersionedLDBAVLStorageSpecification
 
   property("Persistence AVL batch prover - save additional info") {
     testAddInfoSaving(createVersionedStore _)
+  }
+
+  property("Persistence AVL batch prover - write an update after proof generation") {
+    prepareUpdateTest(createVersionedStore _)
   }
 
   property("dumping snapshot") {

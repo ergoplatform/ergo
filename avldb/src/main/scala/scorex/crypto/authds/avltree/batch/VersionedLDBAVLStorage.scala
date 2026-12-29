@@ -59,6 +59,17 @@ class VersionedLDBAVLStorage(store: LDBVersionedStore)
 
   override def update[K <: Array[Byte], V <: Array[Byte]](prover: BatchAVLProver[DigestType, _],
                                                           additionalData: Seq[(K, V)]): Try[Unit] = {
+    prepareUpdate(prover, additionalData)()
+  }
+
+  /**
+    * Collect tree changes made since the last proof, along with additional data, without writing them to the database.
+    * Should be called before `prover.generateProof()`, which resets marks of the changed nodes.
+    *
+    * @return function which writes the changes to the database
+    */
+  def prepareUpdate[K <: Array[Byte], V <: Array[Byte]](prover: BatchAVLProver[DigestType, _],
+                                                        additionalData: Seq[(K, V)]): () => Try[Unit] = {
     val digestWrapper = prover.digest
     val indexes = Seq(topNodeHashKey -> nodeLabel(prover.topNode),
       topNodeHeightKey -> Ints.toByteArray(prover.rootNodeHeight))
@@ -67,7 +78,7 @@ class VersionedLDBAVLStorage(store: LDBVersionedStore)
     val toUpdate = indexes ++ toInsert
     val toUpdateWithWrapped = toUpdate ++ additionalData
 
-    store.update(digestWrapper, toRemove, toUpdateWithWrapped)
+    () => store.update(digestWrapper, toRemove, toUpdateWithWrapped)
   }
 
   //todo: optimize the method

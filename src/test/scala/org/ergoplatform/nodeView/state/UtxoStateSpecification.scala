@@ -20,6 +20,8 @@ import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators._
 import org.ergoplatform.utils.{ErgoCompilerHelpers, ErgoCorePropertyTest, RandomWrapper}
 import org.scalatest.OptionValues
 import scorex.crypto.authds.ADKey
+import scorex.crypto.authds.avltree.batch.Lookup
+import scorex.crypto.hash.Digest32
 import scorex.db.ByteArrayWrapper
 import scorex.util.{ModifierId, bytesToId}
 import scorex.util.encode.Base16
@@ -716,6 +718,76 @@ class UtxoStateSpecification extends ErgoCorePropertyTest with OptionValues with
     stateAfterBlock2.rollbackTo(genesisVersion) shouldBe 'failure
     stateAfterBlock2.rootDigest shouldEqual block2.header.stateRoot
     us.closeStorage()
+  }
+
+  property("applyModifier() does not write a block with wrong AD proofs root far behind the chain tip") {
+    // the chain tip is far above, as during initial sync; the second node does not keep versions at all
+    Seq(settings.nodeSettings.keepVersions, 0).foreach { keepVersions =>
+      val st = settings.copy(nodeSettings = settings.nodeSettings.copy(keepVersions = keepVersions))
+      val estimatedTip = Some(keepVersions + 1000)
+      val (us, bh) = createUtxoState(st)
+      val genesis = validFullBlock(parentOpt = None, us, bh)
+      val state = WrappedUtxoState(us, bh, st).applyModifier(genesis, estimatedTip)(_ => ()).get
+      val block = validFullBlock(Some(genesis), state)
+
+      val wrongProofsRoot = Digest32 @@ block.header.ADProofsRoot.map(b => (b ^ 1).toByte)
+      val wrongHeader = block.header.copy(ADProofsRoot = wrongProofsRoot)
+      val wrongBlock = block.copy(
+        header = wrongHeader,
+        blockTransactions = block.blockTransactions.copy(headerId = wrongHeader.id),
+        extension = block.extension.copy(headerId = wrongHeader.id),
+        adProofs = None
+      )
+
+      state.applyModifier(wrongBlock, estimatedTip)(_ => ()) shouldBe 'failure
+      state.rootDigest shouldEqual genesis.header.stateRoot
+      state.store.lastVersionID.get shouldEqual genesis.header.stateRoot
+      state.store.get(versionToBytes(idToVersion(wrongBlock.id))) shouldBe None
+
+      state.applyModifier(block, estimatedTip)(_ => ()).get.rootDigest shouldEqual block.header.stateRoot
+      us.closeStorage()
+    }
+  }
+
+  property("applyModifier() applies a valid block far behind the chain tip on the second attempt") {
+    def dbContent(s: UtxoState): Seq[(String, String)] = {
+      val records = Seq.newBuilder[(String, String)]
+      s.store.processAll { case (k, v) => records += Base16.encode(k) -> Base16.encode(v) }
+      records.result()
+    }
+
+    Seq(settings.nodeSettings.keepVersions, 0).foreach { keepVersions =>
+      val st = settings.copy(nodeSettings = settings.nodeSettings.copy(keepVersions = keepVersions))
+      val estimatedTip = Some(keepVersions + 1000) // previous versions are not kept
+      val (builderUs, bh) = createUtxoState(st)
+      val cleanUs = UtxoState.fromBoxHolder(bh, None, createTempDir, st, parameters)
+      val retriedUs = UtxoState.fromBoxHolder(bh, None, createTempDir, st, parameters)
+      try {
+        val first = validFullBlock(parentOpt = None, builderUs, bh)
+        val wrapped = WrappedUtxoState(builderUs, bh, st).applyModifier(first, estimatedTip)(_ => ()).get
+        val block = validFullBlock(Some(first), wrapped)
+        val clean = cleanUs.applyModifier(first, estimatedTip)(_ => ()).get
+        val retried = retriedUs.applyModifier(first, estimatedTip)(_ => ()).get
+
+        // lookups on untouched boxes add extra bytes to the first proof so applyModifier takes the second attempt
+        val spentIds = (first.blockTransactions.txs ++ block.blockTransactions.txs)
+          .flatMap(_.inputs.map(i => bytesToId(i.boxId)))
+          .toSet
+        val untouched = bh.boxes.values.filterNot(b => spentIds.contains(bytesToId(b.id))).take(10).toSeq
+        untouched should not be empty
+        untouched.foreach(b => retried.persistentProver.performOneOperation(Lookup(b.id)).get)
+
+        val result = retried.applyModifier(block, estimatedTip)(_ => ())
+        result shouldBe 'success
+        result.get.version shouldEqual idToVersion(block.id)
+        result.get.rootDigest shouldEqual block.header.stateRoot
+
+        val cleanApplied = clean.applyModifier(block, estimatedTip)(_ => ()).get
+        dbContent(result.get) shouldEqual dbContent(cleanApplied)
+      } finally {
+        Seq(builderUs, cleanUs, retriedUs).foreach(_.closeStorage())
+      }
+    }
   }
 
   private def genExtension(header: Header, sc: ErgoStateContext): Extension = {

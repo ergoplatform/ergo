@@ -13,7 +13,7 @@ import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransacti
 import org.ergoplatform.nodeView.ErgoReadersHolder.{GetDataFromHistory, GetReaders, Readers}
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
 import org.ergoplatform.settings.RESTApiSettings
-import org.ergoplatform.utils.Stubs
+import org.ergoplatform.utils.{MempoolTestHelpers, Stubs}
 import org.ergoplatform.{DataInput, ErgoBox, ErgoBoxCandidate, Input}
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
@@ -31,6 +31,7 @@ class TransactionApiRouteSpec extends AnyFlatSpec
   with Matchers
   with ScalatestRouteTest
   with Stubs
+  with MempoolTestHelpers
   with ApiCodecs
   with FailFastCirceSupport {
 
@@ -87,6 +88,28 @@ class TransactionApiRouteSpec extends AnyFlatSpec
     }
     val readers = system.actorOf(Props(new CostedReadersStub))
     TransactionsApiRoute(readers, nodeViewRef, settings).route
+  }
+
+  it should "return the average fee, or the fee in a full block if it is higher" in {
+    val params = utxoState.parameters
+    for ((averageFee, expected) <- Seq(2000000L -> 3000000L, 4000000L -> 4000000L)) {
+      val pool = new FakeMempool(Seq.empty) {
+        override def getRecommendedFee(expectedWaitTimeMinutes: Int, txSize: Int): Long =
+          if (expectedWaitTimeMinutes == 5 && txSize == 300) averageFee else 0L
+
+        override def getFeeInFullBlock(txSize: Int, maxBlockCost: Int, maxBlockSize: Int): Long =
+          if (txSize == 300 && maxBlockCost == params.maxBlockCost && maxBlockSize == params.maxBlockSize) 3000000L else 0L
+      }
+      val readers = system.actorOf(Props(new Actor {
+        def receive: PartialFunction[Any, Unit] = {
+          case GetReaders => sender() ! Readers(history, utxoState, pool, wallet)
+        }
+      }))
+      Get(prefix + "/getFee?waitTime=5&txSize=300") ~> TransactionsApiRoute(readers, nodeViewRef, settings).route ~> check {
+        status shouldBe StatusCodes.OK
+        responseAs[Long] shouldBe expected
+      }
+    }
   }
 
   it should "post transaction" in {

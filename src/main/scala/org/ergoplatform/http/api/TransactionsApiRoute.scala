@@ -229,7 +229,11 @@ case class TransactionsApiRoute(readersHolder: ActorRef,
   val feeRequestParameters: Directive[(Int, Int)] = parameters("waitTime".as[Int] ? 1, "txSize".as[Int] ? 100)
 
   def getRecommendedFeeR: Route = (path("getFee") & get & feeRequestParameters) { (waitTime, txSize) =>
-    ApiResponse(getMemPool.map(_.getRecommendedFee(waitTime,txSize).asJson))
+    ApiResponse(getStateAndPool.map { case (state, pool) =>
+      val params = state.parameters
+      val feeInFullBlock = pool.getFeeInFullBlock(txSize, params.maxBlockCost, params.maxBlockSize)
+      math.max(pool.getRecommendedFee(waitTime, txSize), feeInFullBlock).asJson
+    })
   }
 
   val waitTimeRequestParameters: Directive[(Long, Int)] = parameters("fee".as[Long] ? 1000L, "txSize".as[Int] ? 100)

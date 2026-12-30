@@ -78,4 +78,14 @@ trait ErgoMemPoolReader extends NodeViewComponent with ContainsModifiers[ErgoTra
     * @return recommended fee value for transaction to be proceeded in specified time
     */
   def getRecommendedFee(expectedWaitTimeMinutes: Int, txSize: Int) : Long
+
+  /**
+    * Get fee which gets a transaction into the first half of the next block, if the waiting transactions use more than
+    * three quarters of this block
+    * @param txSize size of transaction (in bytes)
+    * @param maxBlockCost current limit for the cost of a block
+    * @param maxBlockSize current limit for the size of a block (in bytes)
+    * @return fee, or 0 if the waiting transactions use at most three quarters of a block
+    */
+  def getFeeInFullBlock(txSize: Int, maxBlockCost: Int, maxBlockSize: Int): Long
 }

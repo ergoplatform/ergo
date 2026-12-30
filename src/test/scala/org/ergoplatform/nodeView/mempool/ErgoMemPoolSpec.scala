@@ -8,6 +8,7 @@ import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
 import org.ergoplatform.settings.Constants.TrueTree
 import org.ergoplatform.settings.{ErgoSettings, ErgoValidationSettingsUpdate, Parameters}
 import org.ergoplatform.utils.{ErgoTestHelpers, RandomWrapper}
+import org.ergoplatform.wallet.interpreter.ErgoInterpreter
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatestplus.scalacheck.ScalaCheckPropertyChecks
 import scorex.crypto.authds.ADKey
@@ -36,6 +37,35 @@ class ErgoMemPoolSpec extends AnyFlatSpec
       IndexedSeq(new ErgoBoxCandidate(fee, feeProp, creationHeight = 0))
     )
   }
+
+  private val paymentCost = 13704 // validation cost of an ordinary payment
+
+  /** Smallest cost limit of a block which has place for 8 transactions of the pool with this cost */
+  private def limitFor8(cost: Int): Int = (8 * cost * 4 + 2) / 3
+
+  private val maxCost = limitFor8(paymentCost)
+
+  /** Transaction which only pays `fee`; `index` makes it different from the others, `proofBytes` makes it larger */
+  private def payment(index: Int, fee: Long, proofBytes: Int = 0): UnconfirmedTransaction = {
+    val input = Input(
+      ADKey @@ java.nio.ByteBuffer.allocate(32).putInt(index).array(),
+      ProverResult(Array.fill(proofBytes)(0.toByte), ContextExtension.empty)
+    )
+    val tx = ErgoTransaction(IndexedSeq(input), IndexedSeq(new ErgoBoxCandidate(fee, feeProp, creationHeight = 0)))
+    UnconfirmedTransaction(tx, None).withCost(paymentCost)
+  }
+
+  /** Pool of `count` payments with the fees 0.001, 0.002, 0.003 ... ERG */
+  private def poolOfPayments(count: Int, sorting: SortingOption = SortingOption.FeePerByte, proofBytes: Int = 0): ErgoMemPool = {
+    val feeSettings = settings.copy(nodeSettings = settings.nodeSettings.copy(mempoolSorting = sorting))
+    ErgoMemPool.empty(feeSettings).put((1 to count).map(n => payment(n, n * 1000000L, proofBytes)))
+  }
+
+  /** The fee which gets a transaction of the same size as `utx` into the first half of the next block */
+  private def feeInFullBlock(pool: ErgoMemPool,
+                             maxBlockCost: Int = maxCost,
+                             utx: UnconfirmedTransaction = payment(0, 5000000L)): Long =
+    pool.getFeeInFullBlock(utx.transaction.size, maxBlockCost, Int.MaxValue)
 
   it should "accept valid transaction" in {
     val (us, bh) = createUtxoState(settings)
@@ -530,6 +560,68 @@ class ErgoMemPoolSpec extends AnyFlatSpec
     val updPool = pool.put(utx1, 100).remove(utx1).put(utx2, 500).put(utx3, 5000)
     updPool.size shouldBe 1
     updPool.get(utx3.id).get.lastCheckedTime shouldBe (now + 1)
+  }
+
+  it should "give a fee for the first half of the next block when more than three quarters of it are used" in {
+    for (sorting <- Seq(SortingOption.FeePerByte, SortingOption.FeePerCycle)) {
+      feeInFullBlock(poolOfPayments(0, sorting)) shouldBe 0L
+      feeInFullBlock(poolOfPayments(8, sorting)) shouldBe 0L
+      // 4 payments are in the first half, the next one pays 0.005 ERG
+      feeInFullBlock(poolOfPayments(9, sorting)) shouldBe 5000001L
+    }
+  }
+
+  it should "compare fees by size in a full block, also if the pool is ordered by cost" in {
+    // the large transactions come first in this pool, but they pay less for their size
+    val large = (1 to 5).map(n => payment(n, 8000000L, proofBytes = 3000))
+    val small = (6 to 10).map(n => payment(n, (n - 3) * 1000000L))
+    val pool = poolOfPayments(0, SortingOption.FeePerCycle).put(large ++ small)
+    pool.getAllPrioritized.take(5).map(_.transaction.id).toSet shouldBe large.map(_.transaction.id).toSet
+    feeInFullBlock(pool) shouldBe 3000001L
+  }
+
+  it should "respect the size limit of a block in the fee for a full block" in {
+    // three of these fill the part of 100,000 bytes which the pool can use, the second one is not in the first half
+    val pool = poolOfPayments(4, proofBytes = 26000)
+    val size = pool.getAll.head.transaction.size
+    pool.getFeeInFullBlock(size, Int.MaxValue, maxBlockSize = 100000) should (be > 3000000L and be <= 3000100L)
+    pool.getFeeInFullBlock(size, Int.MaxValue, maxBlockSize = 150000) shouldBe 0L
+    // more than half of both limits is used, but this does not add up
+    pool.getFeeInFullBlock(size, maxBlockCost = 100000, maxBlockSize = 150000) shouldBe 0L
+  }
+
+  it should "not give a higher fee because of a chain of cheap transactions" in {
+    // each transaction spends the output of the one before, so the first one has the weight of all of them
+    val chain = (1 to 9).scanLeft(payment(0, 1000000L)) { case (parent, _) =>
+      val tx = parent.transaction.copy(inputs = IndexedSeq(Input(parent.transaction.outputs.head.id, emptyProverResult)))
+      UnconfirmedTransaction(tx, None).withCost(paymentCost)
+    }
+    val pool = ErgoMemPool.empty(settings).put(chain)
+    pool.pool.orderedTransactions.firstKey.weight should be > 9 * pool.pool.orderedTransactions.firstKey.feePerFactor
+    feeInFullBlock(pool, utx = chain.head) shouldBe 1000001L
+  }
+
+  it should "count the least possible cost for a transaction without a known cost in a full block" in {
+    def fee(count: Int, maxBlockCost: Int): Long = {
+      val txs = poolOfPayments(count).getAll.map(utx => UnconfirmedTransaction(utx.transaction, None))
+      feeInFullBlock(ErgoMemPool.empty(settings).put(txs), maxBlockCost)
+    }
+    val leastCost = ErgoInterpreter.interpreterInitCost
+    fee(8, limitFor8(leastCost)) shouldBe 0L
+    fee(9, 9 * leastCost * 4 / 3 - 1) shouldBe 5000001L
+  }
+
+  it should "not overflow in the fee for a full block" in {
+    // the first of the two transactions needs more than half of the cost limit
+    val pool = ErgoMemPool.empty(settings).put(Seq(payment(1, Long.MaxValue / 2048).withCost(6000), payment(2, 1000000L).withCost(6000)))
+    def fee(size: Int): Long = pool.getFeeInFullBlock(size, maxBlockCost = 10000, Int.MaxValue)
+    fee(pool.getAll.head.transaction.size) should be > Long.MaxValue / 2049
+    fee(Int.MaxValue) shouldBe Long.MaxValue
+    // also if the fee for a negative size does not fit into a Long
+    for (size <- Seq(0, -1, -500000, Int.MinValue)) fee(size) shouldBe 0L
+    // the cost of all transactions together is larger than the largest Int
+    val expensive = ErgoMemPool.empty(settings).put((1 to 3).map(n => payment(n, n * 1000000L).withCost(1000000000)))
+    feeInFullBlock(expensive, Int.MaxValue) shouldBe 3000001L
   }
 
   it should "reject v7 tree spending" in {

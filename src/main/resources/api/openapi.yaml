@@ -3814,6 +3814,7 @@ paths:
           default: 100
     get:
       summary: Get recommended fee (in nanoErgs) for a transaction with specified size (in bytes) to be proceeded in specified time (in minutes)
+      description: Average fee of the past transactions with the shortest waiting time (in whole minutes, at most waitTime) for which there are data. If the transactions which wait now use more than three quarters of a block, the fee is also high enough for the first half of this part, with the highest fees per byte first, for every waitTime. Clients need their own upper limit, as a single transaction with a high cost and a high fee can raise it.
       operationId: getRecommendedFee
       tags:
         - transactions

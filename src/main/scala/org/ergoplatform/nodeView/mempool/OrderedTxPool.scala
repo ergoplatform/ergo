@@ -41,6 +41,12 @@ class OrderedTxPool(val orderedTransactions: TreeMap[WeightedTxId, UnconfirmedTr
 
   private val mempoolCapacity = settings.nodeSettings.mempoolCapacity
 
+  /**
+    * Limit for the size of all transactions of the pool together, in bytes. 1,000 transactions of the largest size fit,
+    * so a larger `mempoolCapacity` gives more place to ordinary transactions only
+    */
+  private val maxTotalSize = 1000L * settings.nodeSettings.maxTransactionSize
+
   private def withoutTransaction(id: ModifierId): TreeMap[WeightedTxId, UnconfirmedTransaction] = {
     // Keep healthy mutations logarithmic; scan by ID only after cardinality diverges.
     transactionsRegistry.get(id) match {
@@ -84,6 +90,8 @@ class OrderedTxPool(val orderedTransactions: TreeMap[WeightedTxId, UnconfirmedTr
   }
 
 
+  private def totalSize: Long = orderedTransactions.valuesIterator.map(_.transaction.size.toLong).sum
+
   /**
     * Add new transaction to the pool and throw away from the pool transaction with the smallest weight
     * if pool is overflown. We should first add transaction and only after it find candidate for replacement
@@ -118,11 +126,14 @@ class OrderedTxPool(val orderedTransactions: TreeMap[WeightedTxId, UnconfirmedTr
           inputs ++ tx.inputs.map(_.boxId -> wtx)
         ).updateFamily(tx, wtx.weight, System.currentTimeMillis(), 0)
     }
-    if (newPool.orderedTransactions.size > mempoolCapacity) {
-      val victim = newPool.orderedTransactions.last._2
-      newPool.remove(victim)
-    } else {
+    val newSize = newPool.totalSize
+    if (newPool.size <= mempoolCapacity && newSize <= maxTotalSize) {
       newPool
+    } else {
+      // one transaction leaves for the new one. If this is the new one itself, or if it is not enough, nothing changes.
+      // This is checked first, as it takes time to remove a transaction with many relatives in the pool
+      val last = newPool.orderedTransactions.last._2
+      if (last.id != tx.id && newSize - last.transaction.size <= maxTotalSize) newPool.remove(last) else this
     }
   }
 

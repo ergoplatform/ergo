@@ -8,6 +8,7 @@ import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import scorex.crypto.authds.ADKey
 import scorex.util.ModifierId
+import sigma.interpreter.{ContextExtension, ProverResult}
 
 class OrderedTxPoolSpec extends AnyFlatSpec with Matchers with ErgoTestHelpers {
   import org.ergoplatform.utils.ErgoCoreTestConstants.emptyProverResult
@@ -139,6 +140,65 @@ class OrderedTxPoolSpec extends AnyFlatSpec with Matchers with ErgoTestHelpers {
       pool.outputs,
       pool.inputs
     )(settings)
+  }
+
+  // the transactions of the pool can have 1,000 times `maxTransactionSize` bytes together
+  private def poolWithMaxTransactionSize(maxTransactionSize: Int): ErgoMemPool =
+    ErgoMemPool.empty(settings.copy(nodeSettings = settings.nodeSettings.copy(maxTransactionSize = maxTransactionSize)))
+
+  // transaction of exactly `size` bytes, its weight is its fee per byte
+  private def transactionOf(size: Int, feePerByte: Long, inputId: BoxId): UnconfirmedTransaction = {
+    val feeProposition = settings.chainSettings.monetary.feeProposition
+    val fee = new org.ergoplatform.ErgoBoxCandidate(feePerByte * size, feeProposition, 0)
+    def withProof(length: Int): ErgoTransaction = {
+      val proof = ProverResult(new Array[Byte](length), ContextExtension.empty)
+      ErgoTransaction(IndexedSeq(new org.ergoplatform.Input(inputId, proof)), IndexedSeq(fee))
+    }
+    val tx = withProof(128 + size - withProof(128).size)
+    tx.size shouldBe size
+    UnconfirmedTransaction(tx, None)
+  }
+
+  // four transactions of 500 bytes in a pool with place for 2,000 bytes, the first one has the smallest weight
+  private val ordinary = (2 to 5).map(i => transactionOf(500, i * 10000L, deterministicRootId(i)))
+  private val fullPool = poolWithMaxTransactionSize(2).put(ordinary)
+
+  it should "throw away the transaction with the smallest weight if all together are too large" in {
+    fullPool.getAll should contain theSameElementsAs ordinary
+
+    val next = transactionOf(500, 60000L, deterministicRootId(6))
+    fullPool.put(next).getAll should contain theSameElementsAs ordinary.tail :+ next
+  }
+
+  it should "stay as it was if a new transaction can not stay" in {
+    // the smallest weight of all, one byte more than the transaction that would leave, more than the whole pool
+    Seq((500, 10000L), (501, 60000L), (2001, 90000L)).foreach { case (size, feePerByte) =>
+      val tx = transactionOf(size, feePerByte, deterministicRootId(1))
+      fullPool.put(tx).getAll should contain theSameElementsAs ordinary
+    }
+    // a known transaction with a larger proof does not fit, the known one stays, also if it has the smallest weight
+    ordinary.take(2).map(_.transaction).foreach { known =>
+      val input = known.inputs.head
+      val proof = ProverResult(new Array[Byte](input.spendingProof.proof.length + 501), ContextExtension.empty)
+      val larger = known.copy(inputs = IndexedSeq(new org.ergoplatform.Input(input.boxId, proof)))
+      larger.id shouldBe known.id
+      val pool = fullPool.put(UnconfirmedTransaction(larger, None))
+      pool.getAll should contain theSameElementsAs ordinary
+      pool.modifierById(known.id).get.size shouldBe 500
+    }
+  }
+
+  it should "work with a negative and with a very large limit for the size" in {
+    poolWithMaxTransactionSize(-1).put(ordinary).size shouldBe 0
+
+    // 3,000,000,000 bytes do not fit into a 32-bit number
+    def withSize(tx: UnconfirmedTransaction, size: Int): UnconfirmedTransaction =
+      UnconfirmedTransaction(tx.transaction.copy(sizeOpt = Some(size)), None)
+    val large = ordinary.map(withSize(_, 750000000))
+    val pool = poolWithMaxTransactionSize(3000000).put(large)
+    pool.getAll should contain theSameElementsAs large
+    val next = withSize(transactionOf(500, 60000L, deterministicRootId(6)), 1)
+    pool.put(next).getAll should contain theSameElementsAs large.tail :+ next
   }
 
   it should "keep indexes consistent when a transaction closes a reconvergent family" in {

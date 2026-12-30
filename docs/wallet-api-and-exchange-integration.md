@@ -1197,14 +1197,21 @@ Before polling deposits or broadcasting withdrawals, query **both** `GET /info` 
 > Convert to 1-indexed traditional block confirmations with:
 > $$\text{blockConfirmations} = (\text{onchain} \land \text{inclusionHeight} \neq \text{null}) \;?\; (\text{fullHeight} - \text{inclusionHeight} + 1) : 0$$
 
-Recommended exchange confirmation thresholds (~2 minutes per block on Ergo Autolykos2 PoW):
+#### Separating Trading Credit from Withdrawal Limits
 
-| Deposit Tier | Traditional `blockConfirmations` | Equivalent Ergo `confirmationsNum` | Approx. Time |
-| :--- | :--- | :--- | :--- |
-| UI "Pending Deposit Detected" | `1` block (or mempool `0`) | `confirmationsNum >= 0` | ~2 min |
-| Standard Retail Deposit (`< $5,000`) | `15`–`20` blocks | `confirmationsNum >= 14` to `19` | ~30–40 min |
-| High-Value Deposit (`$5,000`–`$100,000`) | `30`–`45` blocks | `confirmationsNum >= 29` to `44` | ~60–90 min |
-| Institutional / Whale Deposit (`> $100,000`) | `72`+ blocks | `confirmationsNum >= 71` | ~2.4 hours |
+Confirmation depth alone is not finality and offers little protection when block mining income is small relative to deposit value or when hashrate is concentrated across a small number of pools (for example, at roughly `3 ERG/block`, or `~2,160 ERG/day`, 45–72 blocks represent a small fraction of a large deposit). What actually protects the exchange during a reorganization is the reconciliation hold in [Section 8.6](#86-chain-reorganization-rollback-detection--reconciliation), and only while the deposited value (or assets bought with it) has not left the exchange.
+
+Show a UI `"Pending Deposit Detected"` indicator as soon as a deposit is seen in the mempool (`onchain == false`, `0` block confirmations) or mined in the tip block (`1` block confirmation, `confirmationsNum == 0`), and separate **trading credit** from **withdrawal release** (~2 minutes per block on Ergo Autolykos2 PoW):
+
+| Open deposits of one customer, added up | Credit for trading | Withdrawal of this value |
+| :--- | :--- | :--- |
+| Below 1,000 USD | `30` blocks (`confirmationsNum >= 29`, ~1 hour) | `30` blocks (`confirmationsNum >= 29`) |
+| 1,000 to 10,000 USD | `30` blocks (`confirmationsNum >= 29`, ~1 hour) | `200` blocks (`confirmationsNum >= 199`, ~7 hours) |
+| Above 10,000 USD | `200` blocks (`confirmationsNum >= 199`, ~7 hours) | `200` blocks (`confirmationsNum >= 199`) and a manual check |
+
+- **"Added up" (cumulative exposure):** Sum **all** deposits for the customer that are still inside the waiting window in the right-hand column so a large deposit cannot be split into smaller ones to bypass the higher tier. The withdrawal lock must also cover whatever assets the customer bought with those credited deposits while the window is open.
+- **Why `200` blocks (and its boundaries):** With the default `ergo.node.keepVersions = 200` (`application.conf`), a running node rejects any incoming header whose parent is `200` or more blocks below its best full block (`HeadersProcessor.validateChildBlockHeader`, `hdrTooOld` check `fullBlockHeight - parent.height < nodeSettings.keepVersions`, tested in `VerifyADHistorySpecification`). This stops a hidden branch that was withheld for 200+ blocks from reorganizing that running node. However, it does **not** stop a competing branch whose headers arrive continuously while it grows — the exchange must monitor for competing forks and halt withdrawals when one appears — and a node that starts or resyncs later can still follow the hidden branch. The reconciliation hold in [Section 8.6](#86-chain-reorganization-rollback-detection--reconciliation) therefore remains mandatory.
+- **Review periodically:** These limits are an illustrative starting proposal, not a formal security calculation. Re-evaluate them whenever ERG price, block reward / miner revenue, or mining pool concentration changes.
 
 ### 8.5 Idempotent Deposit Crediting & Native Token Verification
 
@@ -1289,7 +1296,7 @@ retain continuity, maturity and orphan-credit checks.
 # Reference outline only: DB methods below are exchange-implemented contracts, not node APIs.
 # Persist amounts as integers and serialize this loop with withdrawal ledger admission.
 
-MIN_CONFIRMATIONS_NUM = 19  # 20 mined blocks deep is a risk threshold, NOT finality
+MIN_CONFIRMATIONS_NUM = 29  # 30 mined blocks (lowest trading-credit tier in 8.4; NOT finality)
 
 class RetryScan(Exception):
     pass
@@ -1378,7 +1385,7 @@ def sync_blocks_and_deposits(api, db):
             for dep in db.get_pending_deposits_up_to_height(cutoff):
                 if dep.inclusion_header_id != staged[dep.inclusion_height][0]["id"]:
                     raise RetryScan("pending deposit is not on the staged chain")
-                db.credit_user_ledger_idempotent(dep)
+                db.credit_user_ledger_idempotent(dep)  # enforce 8.4 cumulative credit & withdrawal hold tiers
             db.save_ledger_chain_anchor(anchor)
     except (RetryScan, NodeReadError, KeyError):
         # Roll back all staged DB changes. A failed HTTP read must use the same hold/retry path.
@@ -1388,7 +1395,7 @@ def sync_blocks_and_deposits(api, db):
 def execute_withdrawal_batch(api, db):
     check_node_ready(api)
     db.require_reconciled_chain_anchor(api)  # caller holds the serialized ledger/withdrawal lock
-    batch = db.claim_next_pending_withdrawal_batch(max_items=40)  # MUST exclude held accounts/assets
+    batch = db.claim_next_pending_withdrawal_batch(max_items=40)  # MUST exclude reorg-held accounts and 8.4 withdrawal holds
     if not batch:
         return
 

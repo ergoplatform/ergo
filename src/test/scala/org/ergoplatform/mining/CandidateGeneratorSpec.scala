@@ -558,10 +558,10 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
     viewHolderProbe.expectNoMessage(100.millis)
     announcementProbe.expectNoMessage(100.millis)
     candidateGenerator.tell(GenerateCandidate(Seq.empty, reply = true, forced = false), testProbe.ref)
-    val regenerated = testProbe.expectMsgPF(candidateGenDelay) {
+    val cached = testProbe.expectMsgPF(candidateGenDelay) {
       case StatusReply.Success(candidate: Candidate) => candidate
     }
-    (regenerated eq currentCandidate) shouldBe false
+    (cached eq currentCandidate) shouldBe true
 
     countingPowScheme.callsFor(currentBlockWithPreviousSolution.header) - currentHeaderCallsBefore shouldBe 1
     countingPowScheme.callsFor(previousBlock.header) - previousHeaderCallsBefore shouldBe 1
@@ -1953,6 +1953,52 @@ class CandidateGeneratorSpec extends AnyFlatSpec with Matchers with ErgoTestHelp
     candidate.candidateBlock.transactions should have length 1
 
     system.terminate()
+  }
+
+  it should "reply with an error and not restart when the state is broken" in new TestKit(
+    ActorSystem()
+  ) {
+    try {
+      val testDir =
+        s"${defaultSettings.directory}-bad-state-${System.currentTimeMillis()}"
+      val settings           = testSettings(testDir)
+      val readersHolderProbe = TestProbe()
+      val senderProbe        = TestProbe()
+
+      val (us, _) = createUtxoState(settings)
+      // as with a store that misses a node of the AVL tree
+      val brokenState =
+        new UtxoState(us.persistentProver, us.version, us.store, settings) {
+          override def emissionBoxOpt: Option[ErgoBox] =
+            throw new NoSuchElementException("Simulating a missing state node")
+        }
+      val history = HistoryTestHelpers.generateHistory(
+        verifyTransactions = true,
+        stateType          = StateType.Utxo,
+        PoPoWBootstrap     = false,
+        blocksToKeep       = 100
+      )
+
+      val candidateGenerator = CandidateGenerator(
+        defaultMinerSecret.publicImage,
+        readersHolderProbe.ref,
+        TestProbe().ref,
+        settings
+      )
+      readersHolderProbe.expectMsg(GetReaders)
+      val readers = Readers(history, brokenState, ErgoMemPool.empty(settings), walletStub)
+      readersHolderProbe.reply(readers)
+
+      val request = GenerateCandidate(Seq.empty, reply = true, forced = true)
+      candidateGenerator.tell(request, senderProbe.ref)
+      val error = senderProbe.expectMsgPF(candidateGenDelay) {
+        case StatusReply.Error(e) => e
+      }
+      error.getMessage should include("Simulating a missing state node")
+
+      // a restarted generator would ask for the readers again in preStart
+      readersHolderProbe.expectNoMessage(500.millis)
+    } finally system.terminate()
   }
 
   /**

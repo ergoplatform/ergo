@@ -1,17 +1,25 @@
 package org.ergoplatform.mining
 
-import org.ergoplatform.ErgoTreePredef
+import org.ergoplatform.{DataInput, ErgoBox, ErgoBoxCandidate, ErgoTreePredef, Input}
+import org.ergoplatform.ErgoBox.TokenId
 import org.ergoplatform.modifiers.mempool.{ErgoTransaction, UnconfirmedTransaction}
 import org.ergoplatform.nodeView.history.ErgoHistoryUtils._
-import org.ergoplatform.nodeView.state.ErgoStateContext
-import org.ergoplatform.settings.MonetarySettings
+import org.ergoplatform.nodeView.state.{BoxHolder, ErgoStateContext}
+import org.ergoplatform.sdk.wallet.Constants.MaxAssetsPerBox
+import org.ergoplatform.settings.{MonetarySettings, Parameters}
+import org.ergoplatform.settings.Constants.TrueTree
 import org.ergoplatform.utils.{BoxUtils, ErgoCorePropertyTest, RandomWrapper}
 import org.ergoplatform.wallet.interpreter.ErgoInterpreter
 import org.scalacheck.Gen
+import scorex.crypto.hash.Blake2b256
 import scorex.util.{ModifierId, bytesToId}
-import sigma.data.ProveDlog
+import sigma.Colls
+import sigma.data.{Digest32Coll, ProveDlog}
+import sigma.interpreter.ProverResult
 
+import scala.annotation.tailrec
 import scala.concurrent.duration._
+import scala.util.{Success, Try}
 
 class CandidateGeneratorPropSpec extends ErgoCorePropertyTest {
   import org.ergoplatform.utils.ErgoNodeTestConstants._
@@ -197,6 +205,125 @@ class CandidateGeneratorPropSpec extends ErgoCorePropertyTest {
     // miner collects correct transactions from mempool even if they have tokens
     checkCollectTxs(Int.MaxValue, Int.MaxValue, withTokens = true)
 
+  }
+
+  property("collect the same transactions as when validating the fee transaction after each of them") {
+    type Tokens = Seq[(TokenId, Long)]
+
+    // boxes anyone can spend
+    def box(n: Int, value: Long, tokens: Tokens = Seq.empty): ErgoBox =
+      new ErgoBox(value, TrueTree, Colls.fromItems(tokens: _*), Map.empty, ModifierId @@ f"$n%064x", 0.toShort, 0)
+
+    // transaction which pays the whole box as fees of the same size, or to anyone if there are none
+    def pay(from: ErgoBox, fees: Int = 1, dataInput: Option[ErgoBox] = None): ErgoTransaction = {
+      val n         = Math.max(fees, 1)
+      val allTokens = from.additionalTokens.toArray.toSeq
+      val outputs   = (0 until n).map { i =>
+        val tokens = allTokens.slice(allTokens.size * i / n, allTokens.size * (i + 1) / n)
+        val value  = from.value * (i + 1) / n - from.value * i / n
+        new ErgoBoxCandidate(value, if (fees == 0) TrueTree else feeProp, 0, Colls.fromItems(tokens: _*))
+      }
+      val inputs = IndexedSeq(Input(from.id, ProverResult.empty))
+      ErgoTransaction(inputs, dataInput.map(b => DataInput(b.id)).toIndexedSeq, outputs)
+    }
+
+    // `rewardSpace` is what the tokens have to take in a box, each of them takes from 33 to 41 bytes
+    def tokens(rewardSpace: Int): Tokens = {
+      val n = Math.min(rewardSpace / 33, MaxAssetsPerBox)
+      (0 until n).map { i =>
+        val id: TokenId = Digest32Coll @@ Colls.fromArray(Blake2b256(s"token $i"))
+        id -> (1L << (7 * Math.min(8, Math.max(0, rewardSpace - 33 * n - 8 * i))))
+      }
+    }
+
+    val payments = (1 to 12).map(n => box(n, 1000000L * n))
+    val many     = box(20, 127000000L)
+    val big      = box(21, 1000000000000000L)
+    val height   = EmptyHistoryHeight
+
+    def contextWith(params: Parameters): ErgoStateContext =
+      ErgoStateContext.empty(genesisStateDigest, settings.chainSettings, params)
+        .upcoming(defaultMinerPkPoint, 1L, settings.chainSettings.initialNBits, defaultVotes, emptyVSUpdate, params.blockVersion)
+    val upcomingContext = contextWith(parameters)
+
+    def feeTxFor(txs: Seq[ErgoTransaction]): ErgoTransaction =
+      CandidateGenerator.collectFees(height, txs, defaultMinerPk, upcomingContext).get
+
+    // the box which collects the fees of the transaction with tokens is almost of the maximal size
+    val rewardSpace = ErgoBox.MaxBoxSize - 2 - feeTxFor(Seq(pay(box(22, 2000000000L)))).outputs.head.bytes.length
+    val withTokens  = box(22, 2000000000L, tokens(rewardSpace))
+    val fewTokens   = box(23, 2000000000L, tokens(100))
+    feeTxFor(Seq(pay(withTokens, fees = 2))).outputs.head.bytes.length should be <= ErgoBox.MaxBoxSize
+
+    val us = createUtxoState(BoxHolder(payments ++ Seq(many, big, withTokens, fewTokens)), parameters)
+
+    def costed(txs: Seq[ErgoTransaction], context: ErgoStateContext, maxCost: Int = Int.MaxValue): Try[Seq[(ErgoTransaction, Int)]] = Try {
+      val verifier = ErgoInterpreter(context.currentParameters)
+      txs.map(tx => tx -> us.withTransactions(txs).validateWithCost(tx, context, maxCost, Some(verifier)).get)
+    }
+
+    // the simple way to assemble a block
+    @tailrec
+    def assemble(txs: Seq[ErgoTransaction],
+                 context: ErgoStateContext,
+                 maxCost: Int,
+                 maxSize: Int,
+                 collected: Seq[ErgoTransaction] = Seq.empty,
+                 block: Seq[ErgoTransaction] = Seq.empty,
+                 invalid: Seq[ModifierId] = Seq.empty): (Seq[ErgoTransaction], Seq[ModifierId]) = txs match {
+      case Seq() => block -> invalid
+      case tx +: others if CandidateGenerator.doublespend(block, tx) || costed(collected :+ tx, context, maxCost).isFailure =>
+        assemble(others, context, maxCost, maxSize, collected, block, invalid :+ tx.id)
+      case tx +: others =>
+        val newCollected = collected :+ tx
+        val newBlock = newCollected ++ CandidateGenerator.collectFees(height, newCollected, defaultMinerPk, context)
+        costed(newBlock, context) match {
+          case Success(txs) if CandidateGenerator.correctLimits(txs, maxCost, maxSize) =>
+            assemble(others, context, maxCost, maxSize, newCollected, newBlock, invalid)
+          case _ => block -> invalid
+        }
+    }
+
+    def check(txs: Seq[ErgoTransaction], context: ErgoStateContext, maxCost: Int, maxSize: Int): Seq[ErgoTransaction] = {
+      val expected = assemble(txs, context, maxCost, maxSize)
+      CandidateGenerator.collectTxs(defaultMinerPk, maxCost, maxSize, us, context, txs) shouldBe expected
+      expected._1
+    }
+
+    val Seq(first, second) = payments.take(2).map(pay(_))
+    val parent = pay(payments(3), fees = 0)
+
+    // transactions, and how many of them have to be in a block without limits
+    val sequences = Seq(
+      12 -> (payments.map(pay(_)) :+ first),
+      // the 128th input of the fee transaction and a much greater value in one step, both numbers need more bytes then
+      2 -> Seq(pay(many, fees = 127), pay(big), pay(many, fees = 127)),
+      // the greater value makes the box which collects the fees too big
+      1 -> Seq(pay(withTokens, fees = 2), pay(big), pay(withTokens, fees = 2)),
+      // several new fees at once
+      5 -> Seq(first, second, pay(fewTokens), pay(many, fees = 4), pay(big), first),
+      // boxes created by other transactions of the block, whose fees can be spent only once
+      5 -> Seq(first, second,
+        pay(payments(2), dataInput = Some(feeTxFor(Seq(first)).outputs.head)),
+        pay(payments(2), dataInput = Some(feeTxFor(Seq(first, second)).outputs.head)),
+        feeTxFor(Seq(first)), feeTxFor(Seq(second)),
+        pay(parent.outputs.head), parent, pay(parent.outputs.head), pay(big))
+    )
+
+    try sequences.foreach { case (number, txs) =>
+      val collected = check(txs, upcomingContext, Int.MaxValue, Int.MaxValue).init
+      collected.size should be >= number
+      // limits which let in one transaction less, and just enough for each of them
+      (1 to collected.size).foreach { n =>
+        val payments = collected.take(n)
+        val block    = costed(payments :+ feeTxFor(payments), upcomingContext).get
+        val cost     = block.map(_._2).sum
+        val size     = block.map(_._1.size).sum
+        Seq(cost, cost + 1).foreach(check(txs, upcomingContext, _, Int.MaxValue))
+        Seq(size, size + 1).foreach(check(txs, upcomingContext, Int.MaxValue, _))
+        check(txs, contextWith(parameters.withBlockCost(block.last._2)), Int.MaxValue, Int.MaxValue)
+      }
+    } finally us.closeStorage()
   }
 
   property("should not be able to spend recent fee boxes") {

@@ -14,6 +14,7 @@ import org.ergoplatform.modifiers.history.BlockTransactionsSerializer
 import org.ergoplatform.network.ErgoNodeViewSynchronizerMessages._
 import org.ergoplatform.network.ErgoNodeViewSynchronizer._
 import org.ergoplatform.nodeView.ErgoNodeViewHolder
+import org.ergoplatform.nodeView.ErgoNodeViewHolder.BlockAppliedTransactions
 import org.ergoplatform.nodeView.ErgoNodeViewHolder.ReceivableMessages.GetDataFromCurrentView
 import org.ergoplatform.nodeView.history.{ErgoHistory, ErgoHistoryReader, ErgoSyncInfoMessageSpec, ErgoSyncInfoV2}
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
@@ -21,7 +22,7 @@ import org.ergoplatform.nodeView.state.wrapped.WrappedUtxoState
 import org.ergoplatform.nodeView.state.{StateType, UtxoState}
 import org.ergoplatform.sanity.ErgoSanity._
 import org.ergoplatform.settings.Constants.TrueTree
-import org.ergoplatform.settings.{ErgoSettings, ErgoSettingsReader, UtxoSettings}
+import org.ergoplatform.settings.{ErgoSettings, ErgoSettingsReader, NodeConfigurationSettings, UtxoSettings}
 import org.ergoplatform.utils.BoxUtils
 import org.ergoplatform.validation.{ParentHeaderNotFoundError, RecoverableModifierError}
 import org.ergoplatform.wallet.utils.FileUtils
@@ -32,7 +33,7 @@ import scorex.core.network.ModifiersStatus.{Held, Received, Requested, Unknown}
 import scorex.core.network.NetworkController.ReceivableMessages.{PenalizePeer, SendToNetwork}
 import org.ergoplatform.network.message._
 import org.ergoplatform.network.peer.{PeerInfo, PenaltyType}
-import scorex.core.network.{ConnectedPeer, DeliveryTracker, SendToPeers}
+import scorex.core.network.{ConnectedPeer, DeliveryTracker, SendToPeer, SendToPeers}
 import scorex.crypto.authds.{ADKey, SerializedAdProof}
 import scorex.util.{ModifierId, bytesToId}
 import org.ergoplatform.serialization.ErgoSerializer
@@ -1892,14 +1893,14 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
    *
    * A single peer sending plenty of declined (and thus cheap to produce and to check) transactions must not be able to
    * shut down transaction intake of the whole node. See `MaxDeclined`, `MinDeclinedTxCost`, `addDeclined` and
-   * `txAcceptanceFilter` in `ErgoNodeViewSynchronizer`.
+   * `canRequestTxs` in `ErgoNodeViewSynchronizer`.
    */
 
   private val BlocksInDeclinedChain = 10
 
   /**
     * Per-peer mempool processing budget between two applied blocks, `MempoolPeerCostPerBlock` in the synchronizer.
-    * A peer's transaction intake is stopped when the budget is reached, see `txAcceptanceFilter`.
+    * A peer's transaction intake is stopped when the budget is reached, see `canRequestTxs`.
     */
   private val PeerBudgetBetweenBlocks = 10000000
 
@@ -1924,10 +1925,16 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
 
   /**
     * Fixture for the declined transactions properties. Unlike `SynchronizerFixture`, the history here has all the
-    * blocks applied, so that `hr.fullBlockHeight == hr.headersHeight` and `txAcceptanceFilter` may pass.
+    * blocks applied, so that `hr.fullBlockHeight == hr.headersHeight` and `canRequestTxs` may pass.
     */
-  private class DeclinedTransactionsFixture extends AkkaFixture {
+  private class DeclinedTransactionsFixture(nodeSettings: NodeConfigurationSettings,
+                                            syncInterval: FiniteDuration) extends AkkaFixture {
     implicit val ec: ExecutionContextExecutor = system.dispatcher
+
+    private val testSettings = settings.copy(
+      nodeSettings = nodeSettings,
+      scorexSettings = settings.scorexSettings.copy(network = settings.scorexSettings.network.copy(syncInterval = syncInterval))
+    )
 
     val ncProbe = TestProbe("NetworkControllerProbe")
     val vhProbe = TestProbe("ViewHolderProbe")
@@ -1948,7 +1955,7 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
         ncProbe.ref,
         vhProbe.ref,
         ErgoSyncInfoMessageSpec,
-        settings,
+        testSettings,
         syncTracker,
         deliveryTracker
       )(ec)
@@ -1959,11 +1966,15 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
     synchronizerRef ! ChangedHistory(declinedHistory)
     synchronizerRef ! ChangedMempool(ErgoMemPool.empty(settings))
 
-    def newPeer: ConnectedPeer = ConnectedPeer(
-      connectionIdGen.sample.get,
-      pchProbe.ref,
-      Some(PeerInfo(defaultPeerSpec, System.currentTimeMillis()))
-    )
+    def newPeer: ConnectedPeer = {
+      val peer = ConnectedPeer(
+        connectionIdGen.sample.get,
+        pchProbe.ref,
+        Some(PeerInfo(defaultPeerSpec, System.currentTimeMillis()))
+      )
+      synchronizerRef ! HandshakedPeer(peer)
+      peer
+    }
 
     /**
       * Simulate `txs` declined by the mempool after they were received from `peer`, each of them being checked with
@@ -2010,6 +2021,46 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
       }
     }
 
+    /** `peer` announces `txs` one by one, as a node does when it accepts them */
+    def announce(peer: ConnectedPeer, txs: Seq[ErgoTransaction]): Unit =
+      txs.foreach { tx =>
+        val invData = InvData(ErgoTransaction.modifierTypeId, Seq(tx.id))
+        synchronizerRef ! Message(InvSpec, Left(InvSpec.toBytes(invData)), Some(peer))
+      }
+
+    /** Transactions requested so far, with the peer asked for each of them (drains `ncProbe`) */
+    def requestedTxs(): Seq[(ModifierId, ConnectedPeer)] =
+      ncProbe.receiveWhile(max = 10.seconds, idle = 50.millis) { case m => m }.collect {
+        case SendToNetwork(msg, SendToPeer(peer)) if msg.spec.messageCode == RequestModifierSpec.messageCode =>
+          msg.data.get.asInstanceOf[InvData] match {
+            case InvData(ErgoTransaction.modifierTypeId, ids) =>
+              ids should not be empty
+              ids.map(_ -> peer)
+            case _ => Seq.empty
+          }
+      }.flatten
+
+    /** Postponed transactions requested now, see `RequestPostponedTxs` */
+    def requestedLater(): Seq[(ModifierId, ConnectedPeer)] = {
+      synchronizerRef ! RequestPostponedTxs
+      requestedTxs()
+    }
+
+    /**
+      * `peer` delivers `txs` when its budget allows only one more to be declined, so one of them is processed, and the
+      * others wait for its result
+      */
+    def deliverAfterDeclines(peer: ConnectedPeer, txs: Seq[ErgoTransaction]): Unit = {
+      declineTxs(peer, count = PeerBudgetBetweenBlocks / MinDeclinedTxCost - 1, cost = 1000)
+      announce(peer, txs)
+      requestedTxs() shouldBe txs.map(_.id -> peer)
+      val modData = ModifiersData(ErgoTransaction.modifierTypeId, txs.map(tx => tx.id -> tx.bytes).toMap)
+      synchronizerRef ! Message(ModifiersSpec, Left(ModifiersSpec.toBytes(modData)), Some(peer))
+    }
+
+    /** A new block is applied, so the budgets for transactions are free again */
+    def newBlock(): Unit = synchronizerRef ! RemoteBlockApplied(declinedHistory.bestHeaderOpt.get, Seq.empty)
+
     /** Transactions forwarded to the view holder (i.e. to the mempool) for processing so far (drains `vhProbe`) */
     def txsForwardedToMempool(): Seq[UnconfirmedTransaction] =
       vhProbe.receiveWhile(max = 10.seconds, idle = 50.millis) { case m => m }.collect {
@@ -2017,8 +2068,13 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
       }
   }
 
-  private def withDeclinedTransactionsFixture(testCode: DeclinedTransactionsFixture => Any): Unit = {
-    val fixture = new DeclinedTransactionsFixture
+  private def withDeclinedTransactionsFixture(testCode: DeclinedTransactionsFixture => Any): Unit =
+    withNodeSettings(settings.nodeSettings)(testCode)
+
+  // the interval is long, so that nothing periodic disturbs the tests, which request postponed transactions themselves
+  private def withNodeSettings(nodeSettings: NodeConfigurationSettings, syncInterval: FiniteDuration = 1.hour)
+                              (testCode: DeclinedTransactionsFixture => Any): Unit = {
+    val fixture = new DeclinedTransactionsFixture(nodeSettings, syncInterval)
     try {
       testCode(fixture)
     }
@@ -2294,6 +2350,417 @@ class ErgoNodeViewSynchronizerSpecification extends AnyPropSpec
 
       // the invalidated decline did not occupy a slot in the declined table
       synchronizerTestRef.underlyingActor.declinedTxsCount shouldBe 0
+    }
+  }
+
+  /**
+    * A peer announces a transaction only once. If the node can not request it then, because the transactions checked since
+    * the last block used up one of the budgets, it has to request it later, otherwise it never gets this transaction.
+    */
+  property("NodeViewSynchronizer: transaction announced when a budget is used up is requested after the next block") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+
+      def check(useUpBudget: => Unit): Unit = {
+        val tx = dummyDeclinedTx()
+        useUpBudget
+        announce(peer, Seq(tx))
+        requestedTxs() shouldBe empty
+        requestedLater() shouldBe empty
+
+        newBlock()
+        requestedLater() shouldBe Seq(tx.id -> peer)
+
+        // the peer may not have it any more, so it is not requested again when it is not delivered in time
+        synchronizerRef ! CheckDelivery(peer, ErgoTransaction.modifierTypeId, tx.id)
+        deliveryTracker.status(tx.id, ErgoTransaction.modifierTypeId, Seq.empty) shouldBe Unknown
+        requestedLater() shouldBe empty
+      }
+
+      check(declineTxs(newPeer, count = 2, cost = 5000001)) // the budget for all peers, less than a costly one is left
+      check(declineTxs(newPeer, count = 4, cost = 6000000)) // twice this budget
+      check(declineTxs(peer, count = DeclinesToThrottlePeer, cost = 1000)) // the budget for one peer
+
+      // they are requested as long as one more costly transaction fits into the budget for all peers
+      val tx = dummyDeclinedTx()
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, Seq(tx))
+      newBlock()
+      declineTxs(newPeer, count = 2, cost = 5000000)
+      requestedLater() shouldBe Seq(tx.id -> peer)
+    }
+  }
+
+  /**
+    * While a new block is on its way, the node knows the header but has not applied the block yet, and requests no
+    * transactions. This can be the case for two blocks at once, but a node which is further behind still downloads
+    * blocks and would remember mostly transactions of blocks it does not have yet.
+    */
+  property("NodeViewSynchronizer: transaction announced while a block is on its way is requested when it is applied") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val blocks = genChain(3, declinedHistory).tail.toList
+      blocks.head.header.parentId shouldBe declinedHistory.bestFullBlockOpt.get.id
+
+      val announced = blocks.map { block =>
+        declinedHistory.append(block.header).get
+        val tx = dummyDeclinedTx()
+        announce(peer, Seq(tx))
+        requestedTxs() shouldBe empty
+        tx
+      }
+      requestedLater() shouldBe empty
+
+      blocks.foreach(_.blockSections.foreach(declinedHistory.append(_).get))
+      declinedHistory.fullBlockHeight shouldBe declinedHistory.headersHeight
+      requestedLater() shouldBe announced.take(2).reverse.map(_.id -> peer)
+
+      // the same when another peer has blocks of which the node does not know the headers yet
+      val height = declinedHistory.headersHeight
+      val otherPeer = newPeer
+      val announcedAhead = Seq(1, 2, 3).map { ahead =>
+        syncTracker.updateStatus(otherPeer, org.ergoplatform.consensus.Older, Some(height + ahead))
+        val tx = dummyDeclinedTx()
+        announce(peer, Seq(tx))
+        requestedTxs() shouldBe empty
+        tx
+      }
+      requestedLater() shouldBe empty
+
+      syncTracker.updateStatus(otherPeer, org.ergoplatform.consensus.Equal, Some(height))
+      requestedLater() shouldBe announcedAhead.take(2).reverse.map(_.id -> peer)
+    }
+  }
+
+  property("NodeViewSynchronizer: postponed transactions are requested every few seconds") {
+    withNodeSettings(settings.nodeSettings, syncInterval = 100.millis) { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val tx = dummyDeclinedTx()
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, Seq(tx))
+      newBlock()
+
+      Iterator.continually(requestedTxs()).take(100).find(_.nonEmpty) shouldBe Some(Seq(tx.id -> peer))
+    }
+  }
+
+  /**
+    * The transactions announced last are requested first, so new transactions do not wait for old ones when more of them
+    * come than the node can process. As many are requested at once as wait for processing at most.
+    */
+  property("NodeViewSynchronizer: postponed transactions announced last are requested first") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val oldTxs = Seq.fill(10)(dummyDeclinedTx())
+      val newTxs = Seq.fill(60)(dummyDeclinedTx())
+
+      // announced in one message when the budget allows 6 transactions of the largest expected cost, one of them again later
+      val invData = InvData(ErgoTransaction.modifierTypeId, oldTxs.map(_.id))
+      synchronizerRef ! Message(InvSpec, Left(InvSpec.toBytes(invData)), Some(peer))
+      requestedTxs() shouldBe oldTxs.take(6).map(_.id -> peer)
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 4
+
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, newTxs :+ oldTxs(6))
+      newBlock()
+
+      val expected = (oldTxs.drop(7) ++ newTxs :+ oldTxs(6)).reverse.map(_.id -> peer)
+      requestedLater() shouldBe expected.take(50)
+      requestedLater() shouldBe expected.drop(50)
+      requestedLater() shouldBe empty
+    }
+  }
+
+  /**
+    * The peers which can be asked get equal shares, so a peer announcing plenty of transactions does not displace the
+    * others, and a transaction announced by several peers is requested from one of them at a time.
+    */
+  property("NodeViewSynchronizer: peers share the requests for postponed transactions") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peers = Seq(newPeer, newPeer)
+      val txs = Seq.fill(60)(dummyDeclinedTx())
+
+      // no share for a peer with nothing postponed, and none for a peer which used up its budget again
+      announce(newPeer, Seq(dummyDeclinedTx()))
+      requestedTxs().size shouldBe 1
+      val throttledPeer = newPeer
+      val throttledTx = dummyDeclinedTx()
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      peers.foreach(announce(_, txs))
+      announce(throttledPeer, Seq(throttledTx))
+      newBlock()
+      declineTxs(throttledPeer, count = DeclinesToThrottlePeer, cost = 1000)
+
+      val requested = requestedLater()
+      peers.foreach(peer => requested.count(_._2 == peer) shouldBe 25)
+      requested.map(_._1).toSet shouldBe txs.takeRight(50).map(_.id).toSet
+
+      // the ones which are not delivered are requested from the other peer, before older ones
+      def notDelivered(requests: Seq[(ModifierId, ConnectedPeer)]): Unit = requests.foreach { case (id, peer) =>
+        synchronizerRef ! CheckDelivery(peer, ErgoTransaction.modifierTypeId, id)
+      }
+      notDelivered(requested)
+      val requestedAgain = requestedLater()
+      requestedAgain should contain theSameElementsAs requested.map { case (id, peer) => id -> peers.filterNot(_ == peer).head }
+      notDelivered(requestedAgain)
+      requestedLater().map(_._1) shouldBe txs.take(10).reverse.map(_.id)
+
+      newBlock()
+      requestedLater() shouldBe Seq(throttledTx.id -> throttledPeer)
+    }
+  }
+
+  /**
+    * If always the same peer was asked first, it could announce transactions of others and hold them back
+    */
+  property("NodeViewSynchronizer: peers are asked for postponed transactions in a random order") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peers = Seq(newPeer, newPeer)
+      (1 to 30).foreach { _ =>
+        declineTxs(newPeer, count = 2, cost = 6000000)
+        val tx = dummyDeclinedTx()
+        peers.foreach(announce(_, Seq(tx)))
+        newBlock()
+        synchronizerRef ! RequestPostponedTxs
+      }
+
+      val requested = requestedTxs()
+      requested.size shouldBe 30
+      requested.map(_._2).toSet shouldBe peers.toSet
+    }
+  }
+
+  /**
+    * The peer asked first may not have the transaction any more, or not deliver it on purpose, so the other peers which
+    * announced it are asked one after the other, each of them once.
+    */
+  property("NodeViewSynchronizer: postponed transaction not delivered by one peer is requested from the next one") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peers = Seq(newPeer, newPeer)
+      val Seq(lost, delivered) = Seq.fill(2)(dummyDeclinedTx())
+
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      peers.foreach(announce(_, Seq(lost, delivered)))
+      newBlock()
+
+      val first = requestedLater()
+      first.map(_._1) should contain theSameElementsAs Seq(lost.id, delivered.id)
+      requestedLater() shouldBe empty
+
+      synchronizerRef ! SuccessfulTransaction(UnconfirmedTransaction(delivered, None))
+      synchronizerRef ! ChangedMempool(ErgoMemPool.empty(settings).put(UnconfirmedTransaction(delivered, None)))
+      val asked = first.toMap.apply(lost.id)
+      synchronizerRef ! CheckDelivery(asked, ErgoTransaction.modifierTypeId, lost.id)
+      val next = peers.filterNot(_ == asked)
+      requestedLater() shouldBe next.map(lost.id -> _)
+
+      synchronizerRef ! CheckDelivery(next.head, ErgoTransaction.modifierTypeId, lost.id)
+      requestedLater() shouldBe empty
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 0
+    }
+  }
+
+  property("NodeViewSynchronizer: not more postponed transactions are requested than can wait for processing") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      // more peers than places
+      val announced = Seq.fill(60)(dummyDeclinedTx() -> newPeer)
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announced.foreach { case (tx, peer) => announce(peer, Seq(tx)) }
+      newBlock()
+
+      val requested = requestedLater()
+      requested.size shouldBe 50
+      requested ++ requestedLater() should contain theSameElementsAs announced.map { case (tx, peer) => tx.id -> peer }
+
+      // 20 places are taken by delivered transactions of a peer which has almost used up its budget
+      val txs = Seq.fill(60)(dummyDeclinedTx())
+      val peer = newPeer
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, txs)
+      newBlock()
+      deliverAfterDeclines(newPeer, Seq.fill(21)(dummyDeclinedTx()))
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 20
+
+      requestedLater() shouldBe txs.takeRight(30).reverse.map(_.id -> peer)
+    }
+  }
+
+  property("NodeViewSynchronizer: postponed transaction which is known by then is not requested") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val Seq(pooled, invalidated, declined, mined, announcedTwice) = Seq.fill(5)(dummyDeclinedTx())
+
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, Seq(announcedTwice, pooled, invalidated, declined, mined, announcedTwice))
+      newBlock()
+      synchronizerRef ! ChangedMempool(ErgoMemPool.empty(settings)
+        .put(UnconfirmedTransaction(pooled, None))
+        .invalidate(UnconfirmedTransaction(invalidated, None)))
+      declineTxs(newPeer, Seq(declined), cost = 1000)
+      synchronizerRef ! BlockAppliedTransactions(Seq(mined.id))
+
+      requestedLater() shouldBe Seq(announcedTwice.id -> peer)
+
+      // one which is known when it is announced is not postponed at all
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, Seq(pooled, invalidated, declined, mined))
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 0
+    }
+  }
+
+  property("NodeViewSynchronizer: transaction announced many times by a peer is requested from it once") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val tx = dummyDeclinedTx()
+      val invData = InvData(ErgoTransaction.modifierTypeId, Seq.fill(100)(tx.id))
+
+      def announceManyTimes(): Unit = synchronizerRef ! Message(InvSpec, Left(InvSpec.toBytes(invData)), Some(peer))
+
+      def notRequestedAgain(): Unit = {
+        synchronizerRef ! CheckDelivery(peer, ErgoTransaction.modifierTypeId, tx.id)
+        requestedLater() shouldBe empty
+      }
+
+      announceManyTimes()
+      requestedTxs() shouldBe Seq(tx.id -> peer)
+      notRequestedAgain()
+
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      (1 to 3).foreach(_ => announceManyTimes())
+      newBlock()
+      requestedLater() shouldBe Seq(tx.id -> peer)
+      notRequestedAgain()
+    }
+  }
+
+  /**
+    * The oldest ids are dropped beyond the limit, so a peer announcing plenty of transactions can not bloat the memory
+    */
+  property("NodeViewSynchronizer: number of postponed transactions of a peer is limited by the mempool capacity") {
+    withNodeSettings(settings.nodeSettings.copy(mempoolCapacity = 10)) { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val otherPeer = newPeer
+      val txs = Seq.fill(15)(dummyDeclinedTx())
+      val otherTx = dummyDeclinedTx()
+
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(otherPeer, Seq(otherTx))
+      announce(peer, txs ++ txs.takeRight(5)) // the same ones again do not displace others
+      newBlock()
+
+      requestedLater() should contain theSameElementsAs
+        (txs.takeRight(10).map(_.id -> peer) :+ (otherTx.id -> otherPeer))
+    }
+  }
+
+  property("NodeViewSynchronizer: postponed transactions of a disconnected peer are forgotten") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+
+      declineTxs(newPeer, count = 2, cost = 6000000)
+      announce(peer, Seq(dummyDeclinedTx()))
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 1
+      synchronizerRef ! DisconnectedPeer(peer)
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 0
+
+      // the same when a delivered transaction is dropped without processing after its peer disconnected
+      val otherPeer = newPeer
+      newBlock()
+      deliverAfterDeclines(otherPeer, Seq.fill(2)(dummyDeclinedTx()))
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 1
+      synchronizerRef ! DisconnectedPeer(otherPeer)
+      declineTxs(otherPeer, count = 1, cost = 1000)
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 0
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 0
+    }
+  }
+
+  property("NodeViewSynchronizer: a node without the UTXO set does not keep ids of transactions it never requests") {
+    withNodeSettings(settings.nodeSettings.copy(stateType = StateType.Digest)) { ctx =>
+      import ctx._
+
+      announce(newPeer, Seq(dummyDeclinedTx()))
+      requestedTxs() shouldBe empty
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 0
+    }
+  }
+
+  /**
+    * A delivered transaction can be dropped without processing, because the cache for waiting ones is full or its peer
+    * used up the budget meanwhile. It is requested again when this has changed.
+    */
+  property("NodeViewSynchronizer: delivered transaction dropped without processing is requested again") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val txs = Seq.fill(60)(dummyDeclinedTx())
+      deliverAfterDeclines(peer, txs)
+
+      // one is processed, 50 wait and 9 do not fit
+      val processed = txsForwardedToMempool().map(_.id)
+      processed.size shouldBe 1
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 50
+      requestedLater() shouldBe empty
+
+      // the processed one uses up the budget of the peer, so the waiting ones are dropped
+      declineTxs(peer, count = 1, cost = 1000)
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 0
+      requestedLater() shouldBe empty
+
+      newBlock()
+      val requested = requestedLater() ++ requestedLater()
+      requested should contain theSameElementsAs txs.filterNot(tx => processed.contains(tx.id)).map(_.id -> peer)
+      txsForwardedToMempool() shouldBe empty
+    }
+  }
+
+  property("NodeViewSynchronizer: delivered transaction which became known while it waited is not requested again") {
+    withDeclinedTransactionsFixture { ctx =>
+      import ctx._
+
+      val peer = newPeer
+      val txs = Seq.fill(5)(dummyDeclinedTx())
+      deliverAfterDeclines(peer, txs)
+      val processed = txsForwardedToMempool().map(_.id)
+      val Seq(pooled, invalidated, declined, mined) = txs.filterNot(tx => processed.contains(tx.id))
+
+      synchronizerRef ! ChangedMempool(ErgoMemPool.empty(settings)
+        .put(UnconfirmedTransaction(pooled, None))
+        .invalidate(UnconfirmedTransaction(invalidated, None)))
+      synchronizerRef ! BlockAppliedTransactions(Seq(mined.id))
+      declineTxs(newPeer, Seq(declined), cost = 1000)
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 1
+
+      // the processed one uses up the budget of the peer, so the last one is dropped as well
+      declineTxs(peer, count = 1, cost = 1000)
+      synchronizerTestRef.underlyingActor.txProcessingCacheSize shouldBe 0
+      synchronizerTestRef.underlyingActor.postponedTxsCount shouldBe 0
+      txsForwardedToMempool() shouldBe empty
     }
   }
 

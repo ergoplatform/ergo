@@ -149,6 +149,13 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
   private val txsInProcessing = mutable.Map[ConnectedPeer, mutable.Set[ModifierId]]()
 
   /**
+    * Ids of transactions a peer announced which could not be requested or processed then, as the budget was used up, the
+    * cache was full, or a block was on its way. A peer announces a transaction only once, so they are requested later,
+    * see `requestPostponedTxs`. For each peer the ids announced last are at the end, at most as many as the mempool can hold.
+    */
+  private val postponedTxs = mutable.Map[ConnectedPeer, mutable.LinkedHashSet[ModifierId]]()
+
+  /**
     * Cache which contains bytes of transactions we received but not parsed and processed yet
     */
   private val txProcessingCache = mutable.Map[ModifierId, TransactionProcessingCacheRecord]()
@@ -226,11 +233,12 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     * Resume transaction bytes cache processing: forward the first processable record to the mempool,
     * dropping records of over-budget peers and of transactions not worth re-checking, so that a peer
     * which exhausted its budget cannot stall transaction intake of the whole node via the shared cache.
-    * Dropped records are set back to `Unknown` in the delivery tracker, so they can be requested again
-    * when announced by another peer. A record of a peer within its budget which is not admitted only because of its
+    * Dropped records are set back to `Unknown` in the delivery tracker, so they can be requested again, see
+    * `postponedTxs`. A record of a peer within its budget which is not admitted only because of its
     * transactions in processing (see `peerAdmitsTx`) stays in the cache until their results come back.
     */
-  private def processFirstTxProcessingCacheRecord(mp: ErgoMemPool): Unit = {
+  private def processFirstTxProcessingCacheRecord(mp: ErgoMemPool,
+                                                  blockAppliedTxsCache: FixedSizeApproximateCacheQueue): Unit = {
     var forwarded = false
     val records = txProcessingCache.toList.iterator
     while (!forwarded && records.hasNext) {
@@ -247,6 +255,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
         log.info(s"Dropping cached transaction ${encoder.encodeId(txId)} from ${processingCacheRecord.source} " +
           "without processing (its peer is over the per-block budget, or the transaction is known already)")
         deliveryTracker.setUnknown(txId, ErgoTransaction.modifierTypeId)
+        if (isUnknownTx(txId, mp, blockAppliedTxsCache)) postponeTxs(processingCacheRecord.source, Seq(txId))
       }
     }
   }
@@ -255,7 +264,9 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     * To be called when mempool reporting on finished transaction validation.
     * This method adds validation cost to counter and send another
     */
-  private def processMempoolResult(processingResult: InitialTransactionCheckOutcome, mp: ErgoMemPool): Unit = {
+  private def processMempoolResult(processingResult: InitialTransactionCheckOutcome,
+                                   mp: ErgoMemPool,
+                                   blockAppliedTxsCache: FixedSizeApproximateCacheQueue): Unit = {
     val FallbackCostValue = 5000
 
     val costOpt = processingResult.transaction.lastCost
@@ -310,7 +321,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     val withinGlobalLimit = interblockCost.totalCost < MempoolCostPerBlock
 
     if (withinGlobalLimit) {
-      processFirstTxProcessingCacheRecord(mp)
+      processFirstTxProcessingCacheRecord(mp, blockAppliedTxsCache)
     }
   }
 
@@ -340,6 +351,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     context.system.eventStream.subscribe(self, classOf[NewBlockMined])
 
     context.system.scheduler.scheduleAtFixedRate(toDownloadCheckInterval, toDownloadCheckInterval, self, CheckModifiersToDownload)
+    context.system.scheduler.scheduleWithFixedDelay(toDownloadCheckInterval, toDownloadCheckInterval, self, RequestPostponedTxs)
 
     val interval = networkSettings.syncInterval
     context.system.scheduler.scheduleWithFixedDelay(2.seconds, interval, self, SendLocalSyncInfo)
@@ -787,11 +799,59 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     }
     toPutIntoCache.foreach { case (txId, txBytes) =>
       // never grow the cache past its limit; a transaction which does not fit is dropped and its delivery
-      // status cleared, so that it can be requested again when re-announced (e.g. by another peer)
+      // status cleared, so that it can be requested again, see `postponedTxs`
       if (txProcessingCache.size < MaxProcessingTransactionsCacheSize) {
         txProcessingCache.put(txId, new TransactionProcessingCacheRecord(txBytes, remote))
       } else {
         deliveryTracker.clearStatusForModifier(txId, ErgoTransaction.modifierTypeId, ModifiersStatus.Requested)
+        postponeTxs(remote, Seq(txId))
+      }
+    }
+  }
+
+  /**
+    * Put transactions announced by the peer to the end of its `postponedTxs`, dropping the oldest ones beyond the limit.
+    * A transaction can also leave `txProcessingCache` when its peer has disconnected already, then nobody can be asked.
+    */
+  private def postponeTxs(peer: ConnectedPeer, ids: Seq[ModifierId]): Unit = {
+    if (ids.nonEmpty && settings.nodeSettings.mempoolCapacity > 0 && syncTracker.getStatus(peer).nonEmpty) {
+      val postponed = postponedTxs.getOrElseUpdate(peer, mutable.LinkedHashSet[ModifierId]())
+      ids.foreach { id =>
+        postponed -= id // one which was announced before moves to the end
+        postponed += id
+        if (postponed.size > settings.nodeSettings.mempoolCapacity) postponed -= postponed.head
+      }
+    }
+  }
+
+  /**
+    * Request postponed transactions, at most as many as `txProcessingCache` has free places, while the budget for all
+    * peers allows to request announced ones as well. The peers which can be asked get equal shares of the places, in a
+    * random order, and not all of them if there are more peers than places. Of each peer the ones announced last are
+    * requested first. A transaction requested from one peer stays postponed for the others until it is delivered, so the
+    * next one is asked if the first one does not deliver it.
+    */
+  private def requestPostponedTxs(hr: ErgoHistory,
+                                  mp: ErgoMemPool,
+                                  blockAppliedTxsCache: FixedSizeApproximateCacheQueue): Unit = {
+    if (txsWithinBudget > 0) {
+      val freePlaces = MaxProcessingTransactionsCacheSize - txProcessingCache.size
+      val peers = Random.shuffle(postponedTxs.keys.filter(canRequestTxs(hr, _)).toVector).take(freePlaces)
+      peers.foreach { peer =>
+        val share = freePlaces / peers.size
+        val postponed = postponedTxs(peer)
+        val toRequest = mutable.Buffer[ModifierId]()
+        postponed.toVector.reverseIterator.takeWhile(_ => toRequest.size < share).foreach { id =>
+          if (deliveryTracker.getRequestedInfo(ErgoTransaction.modifierTypeId, id).isEmpty) {
+            postponed -= id
+            if (isUnknownTx(id, mp, blockAppliedTxsCache)) toRequest += id
+          }
+        }
+        if (toRequest.nonEmpty) {
+          log.info(s"Requesting ${toRequest.size} postponed transactions from $peer, ${postponed.size} left")
+          requestBlockSection(ErgoTransaction.modifierTypeId, toRequest.toVector, peer)
+        }
+        if (postponed.isEmpty) postponedTxs -= peer
       }
     }
   }
@@ -1186,6 +1246,35 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
 
 
   /**
+    * We download transactions from a peer only if following conditions met
+    */
+  private def canRequestTxs(hr: ErgoHistory, peer: ConnectedPeer): Boolean = {
+    val peerCost = perPeerCost.getOrElse(peer, IncomingTxInfo.empty()).totalCost
+
+    settings.nodeSettings.stateType.holdsUtxoSet && // node holds UTXO set
+      hr.headersHeight >= syncTracker.maxHeight().getOrElse(0) && // our best header is not worse than best around
+      hr.fullBlockHeight == hr.headersHeight && // we have all the full blocks
+      interblockCost.totalCost <= MempoolCostPerBlock * 3 / 2 && // we can download some extra to fill cache
+      peerCost < MempoolPeerCostPerBlock &&
+      txProcessingCache.size <= MaxProcessingTransactionsCacheSize // txs processing cache is not overfull
+  }
+
+  /**
+    * How many transactions of the largest expected cost can be processed before the budget for all peers is used up
+    */
+  private def txsWithinBudget: Int =
+    ((MempoolCostPerBlock - interblockCost.totalCost) / OptimisticMaxTransactionCost).toInt
+
+  /**
+    * Whether a transaction is not in the mempool, requested, invalidated or declined earlier, or in a block already
+    */
+  private def isUnknownTx(id: ModifierId, mp: ErgoMemPool, blockAppliedTxsCache: FixedSizeApproximateCacheQueue): Boolean =
+    deliveryTracker.status(id, ErgoTransaction.modifierTypeId, Seq(mp)) == ModifiersStatus.Unknown &&
+      !mp.isInvalidated(id) &&
+      !blockAppliedTxsCache.mightContain(id) &&
+      !declined.contains(id)
+
+  /**
     * Object ids coming from other node.
     * Filter out modifier ids that are already in process (requested, received or applied),
     * request unknown ids from peer and set this ids to requested state.
@@ -1196,40 +1285,21 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
                            peer: ConnectedPeer,
                            blockAppliedTxsCache: FixedSizeApproximateCacheQueue): Unit = {
 
-    val peerCost = perPeerCost.getOrElse(peer, IncomingTxInfo.empty()).totalCost
-
-    // We download transactions only if following conditions met:
-    def txAcceptanceFilter: Boolean = {
-      settings.nodeSettings.stateType.holdsUtxoSet && // node holds UTXO set
-        hr.headersHeight >= syncTracker.maxHeight().getOrElse(0) && // our best header is not worse than best around
-        hr.fullBlockHeight == hr.headersHeight && // we have all the full blocks
-      interblockCost.totalCost <= MempoolCostPerBlock * 3 / 2 && // we can download some extra to fill cache
-      peerCost < MempoolPeerCostPerBlock &&
-      txProcessingCache.size <= MaxProcessingTransactionsCacheSize // txs processing cache is not overfull
-    }
-
     val modifierTypeId = invData.typeId
 
     val newModifierIds = modifierTypeId match {
       case ErgoTransaction.modifierTypeId =>
-
-        if (txAcceptanceFilter) {
-          val unknownMods = {
-            // check that transaction is not in the mempool already or invalidated earlier
-            invData.ids.filter{mid =>
-              deliveryTracker.status(mid, modifierTypeId, Seq(mp)) == ModifiersStatus.Unknown &&
-                !mp.isInvalidated(mid)
-            }
+        // a node which is still downloading blocks would remember transactions of blocks it does not have yet
+        val bestKnownHeight = math.max(hr.headersHeight, syncTracker.maxHeight().getOrElse(0))
+        if (settings.nodeSettings.stateType.holdsUtxoSet && bestKnownHeight - hr.fullBlockHeight <= 2) {
+          val unknown = invData.ids.distinct.filter(isUnknownTx(_, mp, blockAppliedTxsCache))
+          val (toRequest, toPostpone) = unknown.splitAt(if (canRequestTxs(hr, peer)) txsWithinBudget else 0)
+          if (toRequest.nonEmpty) {
+            log.info(s"Processing ${invData.ids.length} tx invs from $peer, " +
+              s"${unknown.size} of them are unknown, requesting $toRequest")
           }
-          // filter out transactions that were already applied to history
-          val notApplied = unknownMods.filterNot(blockAppliedTxsCache.mightContain)
-          // filter out transactions previously declined
-          val notDeclined = notApplied.filter(id => !declined.contains(id))
-          log.info(s"Processing ${invData.ids.length} tx invs from $peer, " +
-            s"${unknownMods.size} of them are unknown, requesting $notDeclined")
-          val txsToAsk =
-            ((MempoolCostPerBlock - interblockCost.totalCost) / OptimisticMaxTransactionCost).toInt
-          notDeclined.take(txsToAsk)
+          postponeTxs(peer, toPostpone)
+          toRequest
         } else {
           Seq.empty
         }
@@ -1498,6 +1568,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     case DisconnectedPeer(connectedPeer) =>
       syncTracker.clearStatus(connectedPeer)
       txsInProcessing -= connectedPeer
+      postponedTxs -= connectedPeer
   }
 
   protected def sendLocalSyncInfo(historyReader: ErgoHistory): Receive = {
@@ -1515,6 +1586,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
     * Number of declined transaction ids currently kept in the table, exposed for tests
     */
   private[network] def declinedTxsCount: Int = declined.size
+
+  /**
+    * Number of transaction ids currently kept to be requested later, exposed for tests
+    */
+  private[network] def postponedTxsCount: Int = postponedTxs.values.map(_.size).sum
 
   /**
     * Number of transactions currently cached for later processing, exposed for tests
@@ -1611,6 +1687,9 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
         }
       }
 
+    case RequestPostponedTxs =>
+      requestPostponedTxs(historyReader, mempoolReader, blockAppliedTxsCache)
+
     /**
       * Immediately announce a newly mined block to all connected peers.
       * This is called before the block is applied by NodeViewHolder, reducing
@@ -1642,7 +1721,7 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
       clearDeclined()
       clearInterblockCost()
       perPeerCost.clear()
-      processFirstTxProcessingCacheRecord(mempoolReader) // resume cache processing
+      processFirstTxProcessingCacheRecord(mempoolReader, blockAppliedTxsCache) // resume cache processing
 
     // Peer-received block applied - broadcast to our peers
     case RemoteBlockApplied(header, _) =>
@@ -1655,12 +1734,12 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
       clearDeclined()
       clearInterblockCost()
       perPeerCost.clear()
-      processFirstTxProcessingCacheRecord(mempoolReader) // resume cache processing
+      processFirstTxProcessingCacheRecord(mempoolReader, blockAppliedTxsCache) // resume cache processing
 
     case st@SuccessfulTransaction(utx) =>
       val tx = utx.transaction
       deliveryTracker.setHeld(tx.id, ErgoTransaction.modifierTypeId)
-      processMempoolResult(st, mempoolReader)
+      processMempoolResult(st, mempoolReader, blockAppliedTxsCache)
       broadcastModifierInv(tx)
 
     case dt@DeclinedTransaction(utx: UnconfirmedTransaction) =>
@@ -1670,11 +1749,11 @@ class ErgoNodeViewSynchronizer(networkControllerRef: ActorRef,
       if (!mempoolReader.isInvalidated(utx.id)) {
         addDeclined(utx.id)
       }
-      processMempoolResult(dt, mempoolReader)
+      processMempoolResult(dt, mempoolReader, blockAppliedTxsCache)
 
     case ft@FailedTransaction(utx, error) =>
       val id = utx.id
-      processMempoolResult(ft, mempoolReader)
+      processMempoolResult(ft, mempoolReader, blockAppliedTxsCache)
 
       utx.source.foreach { peer =>
         // no need to call deliveryTracker.setInvalid, as mempool will consider invalidated tx in contains()
@@ -1879,7 +1958,7 @@ object ErgoNodeViewSynchronizer {
     *
     * This is not a limit on the load the node accepts: declining transactions is limited per peer by
     * `MinDeclinedTxCost` instead, so that a single peer is not able to shut down transaction intake of the whole
-    * node, see `txAcceptanceFilter` in the class above.
+    * node, see `canRequestTxs` in the class above.
     */
   private[network] val MaxDeclined = 1000
 
@@ -1946,6 +2025,11 @@ object ErgoNodeViewSynchronizer {
   class TransactionProcessingCacheRecord(val txBytes: Array[Byte], val source: ConnectedPeer)
 
   case object CheckModifiersToDownload
+
+  /**
+    * To request transactions which could not be requested when a peer announced them
+    */
+  case object RequestPostponedTxs
 
   /**
    * Serializers for block sections and transactions

@@ -32,6 +32,8 @@ trait MempoolTestHelpers {
 
     override def getRecommendedFee(expectedWaitTimeMinutes: Int, txSize: Int) : Long = 0
 
+    override def getFeeInFullBlock(txSize: Int, maxBlockCost: Int, maxBlockSize: Int): Long = 0
+
     override def getExpectedWaitTime(txFee: Long, txSize: Int): Long = 0
 
   }

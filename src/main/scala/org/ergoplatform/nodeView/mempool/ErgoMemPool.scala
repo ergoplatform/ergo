@@ -7,6 +7,7 @@ import org.ergoplatform.modifiers.mempool.{ErgoTransaction, ErgoTransactionSeria
 import org.ergoplatform.nodeView.mempool.OrderedTxPool.WeightedTxId
 import org.ergoplatform.nodeView.state.{ErgoState, ErgoStateContext, UtxoState}
 import org.ergoplatform.settings.{Algos, Constants, ErgoSettings, MonetarySettings, NodeConfigurationSettings}
+import org.ergoplatform.wallet.interpreter.ErgoInterpreter
 import scorex.util.{ModifierId, ScorexLogging, bytesToId}
 import OrderedTxPool.weighted
 import ErgoMemPool.{Available, BudgetExceeded, InputAvailability, Missing, UnresolvedProducer}
@@ -41,6 +42,13 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
     * When there's no reason to re-check transactions immediately, we assign fake cost to them
     */
   private val FakeCost = 1000
+
+  /**
+    * If the transactions of the pool use more than this part of the limits of a block, they may not all fit: the
+    * transaction which collects their fees and the reserve of the miner need about a fifth of the cost if all of them
+    * are simple payments, and less if they are larger.
+    */
+  private val BlockPartForPool = 0.75
 
   private val nodeSettings: NodeConfigurationSettings = settings.nodeSettings
   private implicit val monetarySettings: MonetarySettings = settings.chainSettings.monetary
@@ -493,6 +501,36 @@ class ErgoMemPool private[mempool](private[mempool] val pool: OrderedTxPool,
       cappedElapsed * posInPool / stats.takenTxns
     } else {
       0
+    }
+  }
+
+  /**
+    * Get fee which gets a transaction into the first half of the next block, if the pool fills the part of this block
+    * which it can use. This is a little more than the fee of the transaction in the middle of this part, for the same
+    * size, when those which pay most for their size come first.
+    *
+    * @param txSize       - size of transaction (in bytes)
+    * @param maxBlockCost - current limit for the cost of a block
+    * @param maxBlockSize - current limit for the size of a block (in bytes)
+    * @return fee, or 0 if the pool does not fill this part
+    */
+  def getFeeInFullBlock(txSize: Int, maxBlockCost: Int, maxBlockSize: Int): Long = {
+    // the own fee of each transaction, as its weight in the pool contains the fees of its descendants
+    val txs = pool.orderedTransactions.valuesIterator.map { utx =>
+      weighted(utx, utx.transaction.size).feePerFactor -> utx
+    }.toVector.sortBy { case (feePerKb, _) => -feePerKb }
+
+    // part of the block which is used after each of them
+    val used = txs.scanLeft((0L, 0L)) { case ((cost, size), (_, utx)) =>
+      (cost + utx.lastCost.getOrElse(ErgoInterpreter.interpreterInitCost), size + utx.transaction.size)
+    }.tail.map { case (cost, size) => math.max(cost.toDouble / maxBlockCost, size.toDouble / maxBlockSize) }
+
+    if (used.lastOption.exists(_ > BlockPartForPool)) {
+      val (feePerKb, _) = txs(used.indexWhere(_ > BlockPartForPool / 2))
+      // rounded up, so that the fee per byte is higher than that of the transaction in the middle
+      (((BigInt(feePerKb) + 1) * txSize + 1023) / 1024).max(0).min(Long.MaxValue).toLong
+    } else {
+      0L
     }
   }
 

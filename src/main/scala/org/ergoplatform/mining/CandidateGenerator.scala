@@ -1045,7 +1045,7 @@ object CandidateGenerator extends ScorexLogging {
     * collecting fees from them to `minerPk`.
     *
     * Resulting transactions total cost does not exceed `maxBlockCost`, total size does not exceed `maxBlockSize`,
-    * and the miner's transaction is correct.
+    * and the miner's transaction is correct. The other transactions can not use the output of that transaction.
     *
     * @return - transactions to include into the block, transaction ids turned out to be invalid.
     */
@@ -1067,26 +1067,90 @@ object CandidateGenerator extends ScorexLogging {
 
     val verifier: ErgoInterpreter = ErgoInterpreter(upcomingContext.currentParameters)
 
+    val feePropositionBytes = upcomingContext.chainSettings.monetary.feePropositionBytes
+
+    def newFeeBoxes(tx: ErgoTransaction): Seq[ErgoBox] =
+      tx.outputs.filter(b => java.util.Arrays.equals(b.propositionBytes, feePropositionBytes))
+
+    /**
+      * Transaction collecting the fees of `txs`, if there are any.
+      * Failure if it is not valid or if the block exceeds its limits with it.
+      */
+    def feeTxFor(txs: Seq[CostedTransaction]): Try[Option[CostedTransaction]] = {
+      val feeTxTry = collectFees(currentHeight, txs.map(_._1), minerPk, upcomingContext) match {
+        case Some(feeTx) =>
+          val newBoxes = txs.flatMap(_._1.outputs)
+          val boxesToSpend = feeTx.inputs.flatMap(i =>
+            newBoxes.find(b => java.util.Arrays.equals(b.id, i.boxId))
+          )
+          feeTx.statefulValidity(boxesToSpend, IndexedSeq(), upcomingContext)(verifier).map(cost => Some(feeTx -> cost))
+        case None =>
+          Success(None)
+      }
+      feeTxTry.failed.foreach { e =>
+        log.warn(s"Fee collecting tx is invalid, details: ${e.getMessage} from ${us.stateContext}")
+      }
+      feeTxTry.filter(feeTx => correctLimits(txs ++ feeTx, maxBlockCost, maxBlockSize))
+    }
+
+    /**
+      * Whether `txs` surely make a correct block together with a transaction collecting their fees, given the one which
+      * collects all of them except for `feeBoxes`.
+      *
+      * The fee transaction has an input for each fee of the block, so to validate it again after each transaction takes
+      * most of the time of the assembly. What its new inputs add is estimated from above instead:
+      * - each of them adds less to the cost than the present ones have on average, as this average includes the fixed part
+      * - each of them has 34 bytes (box id, empty proof, empty context extension), and all of them together add up to
+      *   10 bytes to the number of inputs and to the value of the output (it can not overflow, as all ERG together are
+      *   about 1 % of the maximal value)
+      * Tokens are not estimated. With many of them, the output can also be close to the maximal size of a box.
+      */
+    def surelyFits(txs: Seq[CostedTransaction], feeTx: Option[CostedTransaction], feeBoxes: Seq[ErgoBox]): Boolean =
+      feeBoxes.forall(_.additionalTokens.isEmpty) && feeTx.exists { case (tx, cost) =>
+        tx.outputs.head.bytes.length + 10 <= ErgoBox.MaxBoxSize && correctLimits(
+          txs ++ feeTx,
+          // the limit from the parameters applies to the fee transaction as well
+          math.min(maxBlockCost, upcomingContext.currentParameters.maxBlockCost) -
+            feeBoxes.length * (cost / tx.inputs.length + 1L),
+          maxBlockSize - feeBoxes.length * 34L - 10L
+        )
+      }
+
+    /**
+      * `txs` with the transaction collecting their fees. If they do not fit into the block, the last ones are left out.
+      * This is a safety net, it is needed only if an estimate was too low.
+      */
+    @tailrec
+    def withFees(txs: Seq[CostedTransaction]): Seq[ErgoTransaction] = feeTxFor(txs) match {
+      case Success(feeTx)             => (txs ++ feeTx).map(_._1)
+      case Failure(_) if txs.nonEmpty => withFees(txs.init)
+      case Failure(_)                 => Seq.empty
+    }
+
     @tailrec
     def loop(
               mempoolTxs: Iterable[ErgoTransaction],
-              acc: Seq[CostedTransaction],
+              acc: Vector[CostedTransaction],
               lastFeeTx: Option[CostedTransaction],
+              feeBoxes: Vector[ErgoBox],
               invalidTxs: Seq[ModifierId]
             ): (Seq[ErgoTransaction], Seq[ModifierId]) = {
-      // transactions from mempool and fee txs from the previous step
-      val currentCosted = acc ++ lastFeeTx
-      def current: Seq[ErgoTransaction] = currentCosted.map(_._1)
+      // transactions from mempool and the last validated fee tx, which collects all of their fees except for `feeBoxes`
+      def current: Seq[ErgoTransaction] = (acc ++ lastFeeTx).map(_._1)
 
-      val stateWithTxs = us.withTransactions(current)
+      // without the fee tx, as it changes with each transaction
+      val stateWithTxs = us.withTransactions(acc.map(_._1))
+
+      def spendsFees(tx: ErgoTransaction): Boolean =
+        feeBoxes.exists(b => tx.inputs.exists(i => java.util.Arrays.equals(i.boxId, b.id)))
 
       mempoolTxs.headOption match {
         case Some(tx) =>
-          if (!inputsNotSpent(tx, stateWithTxs) || doublespend(current, tx)) {
+          if (!inputsNotSpent(tx, stateWithTxs) || doublespend(current, tx) || spendsFees(tx)) {
             //mark transaction as invalid if it tries to do double-spending or trying to spend outputs not present
             //do these checks before validating the scripts to save time
             log.debug(s"Transaction ${tx.id} double-spending or spending non-existing inputs")
-            loop(mempoolTxs.tail, acc, lastFeeTx, invalidTxs :+ tx.id)
+            loop(mempoolTxs.tail, acc, lastFeeTx, feeBoxes, invalidTxs :+ tx.id)
           } else {
             // check validity and calculate transaction cost
             stateWithTxs.validateWithCost(
@@ -1097,50 +1161,31 @@ object CandidateGenerator extends ScorexLogging {
             ) match {
               case Success(costConsumed) =>
                 val newTxs = acc :+ (tx -> costConsumed)
-                val newBoxes = newTxs.flatMap(_._1.outputs)
+                val feeBoxesWithNew = feeBoxes ++ newFeeBoxes(tx)
 
-                collectFees(currentHeight, newTxs.map(_._1), minerPk, upcomingContext) match {
-                  case Some(feeTx) =>
-                    val boxesToSpend = feeTx.inputs.flatMap(i =>
-                      newBoxes.find(b => java.util.Arrays.equals(b.id, i.boxId))
-                    )
-                    feeTx.statefulValidity(boxesToSpend, IndexedSeq(), upcomingContext)(verifier) match {
-                      case Success(cost) =>
-                        val blockTxs: Seq[CostedTransaction] = (feeTx -> cost) +: newTxs
-                        if (correctLimits(blockTxs, maxBlockCost, maxBlockSize)) {
-                          loop(mempoolTxs.tail, newTxs, Some(feeTx -> cost), invalidTxs)
-                        } else {
-                          log.debug(s"Finishing block assembly on limits overflow, " +
-                                    s"cost is ${currentCosted.map(_._2).sum}, cost limit: $maxBlockCost")
-                          current -> invalidTxs
-                        }
-                      case Failure(e) =>
-                        log.warn(
-                          s"Fee collecting tx is invalid, not including it, " +
-                            s"details: ${e.getMessage} from ${stateWithTxs.stateContext}"
-                        )
-                        current -> invalidTxs
-                    }
-                  case None =>
-                    log.info(s"No fee proposition found in txs ${newTxs.map(_._1.id)} ")
-                    val blockTxs: Seq[CostedTransaction] = newTxs ++ lastFeeTx.toSeq
-                    if (correctLimits(blockTxs, maxBlockCost, maxBlockSize)) {
-                      loop(mempoolTxs.tail, blockTxs, lastFeeTx, invalidTxs)
-                    } else {
-                      current -> invalidTxs
-                    }
+                if (surelyFits(newTxs, lastFeeTx, feeBoxesWithNew)) {
+                  loop(mempoolTxs.tail, newTxs, lastFeeTx, feeBoxesWithNew, invalidTxs)
+                } else {
+                  feeTxFor(newTxs) match {
+                    case Success(feeTx) =>
+                      loop(mempoolTxs.tail, newTxs, feeTx, Vector.empty, invalidTxs)
+                    case Failure(_) =>
+                      log.debug(s"Finishing block assembly, as ${tx.id} does not fit into the block, " +
+                                s"cost without the fee transaction is ${acc.map(_._2).sum}, cost limit: $maxBlockCost")
+                      withFees(acc) -> invalidTxs
+                  }
                 }
               case Failure(e) =>
                 log.info(s"Not included transaction ${tx.id} due to ${e.getMessage}: ", e)
-                loop(mempoolTxs.tail, acc, lastFeeTx, invalidTxs :+ tx.id)
+                loop(mempoolTxs.tail, acc, lastFeeTx, feeBoxes, invalidTxs :+ tx.id)
             }
           }
         case None => // mempool is empty
-          current -> invalidTxs
+          withFees(acc) -> invalidTxs
       }
     }
 
-    val res = loop(transactions, Seq.empty, None, Seq.empty)
+    val res = loop(transactions, Vector.empty, None, Vector.empty, Seq.empty)
     log.debug(
       s"Collected ${res._1.length} transactions for block #$currentHeight, " +
         s"invalid transaction ids (total:${res._2.length}) for block #$currentHeight : ${res._2}")

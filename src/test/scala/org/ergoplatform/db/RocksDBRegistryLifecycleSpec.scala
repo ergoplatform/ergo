@@ -2,7 +2,9 @@ package org.ergoplatform.db
 
 import org.ergoplatform.utils.ErgoCorePropertyTest
 import org.ergoplatform.wallet.utils.FileUtils
+import org.rocksdb.RocksDB
 import scorex.db.RocksDBFactory
+import scorex.db.RocksDBFactory.RegisteredDB
 
 /**
   * RocksDB counterpart of the 6.0.x StoreRegistryLifecycleSpec (LevelDB StoreRegistry):
@@ -50,5 +52,22 @@ class RocksDBRegistryLifecycleSpec extends ErgoCorePropertyTest with FileUtils {
       second should not be theSameInstanceAs(first)
       second.get(k).toSeq shouldBe v.toSeq
     } finally second.close()
+  }
+
+  property("contains makes no native call after close") {
+    // stands in for the native instance, where a lookup after close crashes the JVM only sometimes
+    class CountingDB extends RocksDB(0L) {
+      var lookups = 0
+      override def keyExists(key: Array[Byte]): Boolean = { lookups += 1; true }
+      override def syncWal(): Unit = ()
+      override def close(): Unit = ()
+    }
+    val impl = new CountingDB
+    val db = RegisteredDB(impl, createTempDir)
+    db.contains(k) shouldBe true
+    impl.lookups shouldBe 1
+    db.close()
+    db.contains(k) shouldBe false
+    impl.lookups shouldBe 1
   }
 }

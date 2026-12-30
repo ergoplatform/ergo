@@ -36,7 +36,8 @@ object RocksDBFactory extends ScorexLogging {
         null
     }
     def get(options: ReadOptions, key: Array[Byte]): Array[Byte] = impl.get(options, key)
-    def contains(key: Array[Byte]): Boolean = impl.keyExists(key)
+    // a native call on a closed RocksDB instance can crash the JVM
+    def contains(key: Array[Byte]): Boolean = open.get() && impl.keyExists(key)
     def iterator: RocksIterator = impl.newIterator()
     def iterator(options: ReadOptions): RocksIterator = impl.newIterator(options)
     def put(key: Array[Byte], value: Array[Byte]): Unit = impl.put(key, value)

@@ -14,7 +14,7 @@ import org.ergoplatform.nodeView.wallet.ErgoWalletService.{
 }
 import org.ergoplatform.nodeView.wallet.WalletScanLogic.ScanResults
 import org.ergoplatform.nodeView.wallet.persistence.{OffChainRegistry, WalletRegistry, WalletStorage}
-import org.ergoplatform.nodeView.wallet.requests.{AssetIssueRequest, BurnTokensRequest, PaymentRequest}
+import org.ergoplatform.nodeView.wallet.requests.{AssetIssueRequest, BurnTokensRequest, PaymentRequest, TransactionGenerationRequest}
 import org.ergoplatform.nodeView.wallet.scanning.{EqualsScanningPredicate, ScanRequest, ScanWalletInteraction}
 import org.ergoplatform.sdk.SecretString
 import org.ergoplatform.sdk.wallet.secrets.{DerivationPath, ExtendedSecretKey}
@@ -32,6 +32,7 @@ import org.ergoplatform.wallet.mnemonic.Mnemonic
 import org.ergoplatform.wallet.secrets.JsonSecretStorage
 import org.scalacheck.Gen
 import org.scalatest.BeforeAndAfterAll
+import scorex.crypto.hash.Blake2b256
 import scorex.db.{LDBKVStore, LDBVersionedStore}
 import scorex.util.encode.Base16
 import sigma.Extensions.ArrayOps
@@ -309,6 +310,63 @@ class ErgoWalletServiceSpec
         signedTx.inputs.size shouldBe 1
         signedTx.outputs.size shouldBe 2
 
+      }
+    }
+  }
+
+  property("it should not generate a transaction with a change box below the minimum value") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val boxSelector = new ReplaceCompactCollectBoxSelector(settings.walletSettings.maxInputs, settings.walletSettings.optimalInputs, None)
+        val input = Seq(Base16.encode(ErgoBoxSerializer.toBytes(testBox(1000000000L, pks.head.script, 0))))
+        def generate(change: Long) =
+          generateUnsignedTransaction(wState, boxSelector, Seq(PaymentRequest(pks.head, 1000000000L - change, Array.empty, Map.empty)), input, Seq.empty)
+
+        generate(0L).get._1.outputs.size shouldBe 1
+        generate(1L).failed.get.getMessage should include("in an output box")
+        generate(100000L).get._1.outputs.last.value shouldBe 100000L
+      }
+    }
+  }
+
+  property("it should split change by size only if there is no valid transaction otherwise") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val selector = new ReplaceCompactCollectBoxSelector(3, 3, None)
+        def token(i: Int) = Blake2b256(s"token$i").toTokenId
+        def generate(request: TransactionGenerationRequest, boxes: Seq[ErgoBox]) =
+          generateUnsignedTransaction(wState, selector, Seq(request), boxes.map(b => Base16.encode(ErgoBoxSerializer.toBytes(b))), Seq.empty)
+        val payment = PaymentRequest(pks.head, 1000000000L, Array.empty, Map.empty)
+
+        // change of 27000 nanoERG is just enough for the change box of 75 bytes, so the usual selection is used
+        val boxes = Seq(100000L, 499900000L, 500027000L).map(v => testBox(v, pks.head.script, 0))
+        val spare = testBox(200000L, pks.head.script, 0)
+        val (tx1, inputs1, _) = generate(payment, boxes :+ spare).get
+        inputs1 shouldBe boxes
+        tx1.outputs.last.bytes.length shouldBe 75
+        tx1.outputs.map(_.value) shouldBe Seq(1000000000L, 27000L)
+
+        // there is no second try for asset issuance, as id of the asset is id of the first box available
+        val issue = AssetIssueRequest(pks.head, Some(1000000000L), 1L, "name", "description", 0, None)
+        val (tx2, inputs2, _) = generate(issue, boxes :+ spare).get
+        inputs2 shouldBe boxes
+        tx2.outputs.head.additionalTokens.toArray.map(_._1) shouldBe Array(inputs2.head.id.toTokenId)
+        val tooManyTokens = (0 until 2).map(i => testBox(600000000L, pks.head.script, 0, (0 until 50).map(j => token(i * 50 + j) -> Long.MaxValue)))
+        generate(issue, tooManyTokens).failed.get.getMessage should include("Output box is too big")
+        val issueWithDust = AssetIssueRequest(pks.head, Some(1000000000L - 1L), 1L, "name", "description", 0, None)
+        generate(issueWithDust, Seq(testBox(1000000000L, pks.head.script, 0))).failed.get.getMessage should include("Not enough nanoERGs (1)")
+
+        // 100 tokens with big amounts do not fit into one box
+        val (tx3, _, _) = generate(payment, tooManyTokens).get
+        tx3.outputs.size shouldBe 3
+        tx3.outputs.map(_.value).sum shouldBe 1200000000L
+        tx3.outputs.flatMap(_.additionalTokens.toArray).toSet shouldBe tooManyTokens.flatMap(_.additionalTokens.toArray).toSet
+
+        // less than MinBoxValue is enough for a change box with one token
+        val oneToken = testBox(1000100000L, pks.head.script, 0, Seq(token(0) -> 55L))
+        generate(payment, Seq(oneToken)).get._1.outputs.last.additionalTokens.toArray shouldBe Array(token(0) -> 55L)
       }
     }
   }

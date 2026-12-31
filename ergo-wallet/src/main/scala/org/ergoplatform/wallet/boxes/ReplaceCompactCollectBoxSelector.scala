@@ -24,13 +24,29 @@ import scala.collection.mutable.ListBuffer
   * @param optimalInputs - optimal number of inputs, when transaction is still not expensive. The box selector is
   *                      trying to add dust if a transaction has less inputs than this.
   * @param reemissionDataOpt - re-emission settings. If provided, re-emission tokens are considered by box selector
+  * @param changeBySize      - whether to split change by size of change boxes, see `withChangeBySize`
   */
 class ReplaceCompactCollectBoxSelector(maxInputs: Int,
                                        optimalInputs: Int,
-                                       override val reemissionDataOpt: Option[ReemissionData])
-  extends DefaultBoxSelector(reemissionDataOpt) {
+                                       override val reemissionDataOpt: Option[ReemissionData],
+                                       changeBySize: Boolean)
+  extends DefaultBoxSelector(reemissionDataOpt, changeBySize) {
+
+  def this(maxInputs: Int, optimalInputs: Int, reemissionDataOpt: Option[ReemissionData]) =
+    this(maxInputs, optimalInputs, reemissionDataOpt, changeBySize = false)
 
   import ReplaceCompactCollectBoxSelector._
+
+  /**
+    * The same selector, but assets and ERG are split between change boxes by size of the boxes. It may find a selection
+    * when this selector can't, or when change boxes are too big or do not have enough ERG for their size.
+    * Sizes are estimated for P2PK change script, so change boxes should be checked in the resulting transaction.
+    */
+  def withChangeBySize: ReplaceCompactCollectBoxSelector =
+    new ReplaceCompactCollectBoxSelector(maxInputs, optimalInputs, reemissionDataOpt, changeBySize = true)
+
+  private def hasValidChange[T <: ErgoBoxAssets](result: BoxSelectionResult[T]): Boolean =
+    result.changeBoxes.forall(DefaultBoxSelector.isValidChange)
 
   /**
     * A method which is selecting boxes to spend in order to collect needed amounts of ergo tokens and assets.
@@ -100,7 +116,9 @@ class ReplaceCompactCollectBoxSelector(maxInputs: Int,
     val dust = tail.sortBy(_.value).take(diff).filter(b => !bsr.inputBoxes.contains(b))
 
     val boxes = bsr.inputBoxes ++ dust
-    calcChange(boxes, targetBalance, targetAssets).mapRight(changeBoxes => selectionResultWithEip27Output(boxes, changeBoxes))
+    val withDust = calcChange(boxes, targetBalance, targetAssets).mapRight(changeBoxes => selectionResultWithEip27Output(boxes, changeBoxes))
+    // collecting dust is optional, so it should not break a payment which is fine without it
+    if (changeBySize && !withDust.right.exists(hasValidChange) && hasValidChange(bsr)) Right(bsr) else withDust
   }
 
   protected[boxes] def compress[T <: ErgoBoxAssets](bsr: BoxSelectionResult[T],
@@ -114,7 +132,7 @@ class ReplaceCompactCollectBoxSelector(maxInputs: Int,
       boxes.filter(!_.tokens.keySet.exists(tid => targetAssetsKeys.contains(tid)))
         .sortBy(b => BoxSelector.valueOf(b, reemissionDataOpt))
 
-    if (diff >= BoxSelector.valueOf(sortedBoxesToThrowAway.head, reemissionDataOpt)) {
+    if (sortedBoxesToThrowAway.headOption.exists(b => diff >= BoxSelector.valueOf(b, reemissionDataOpt))) {
       var thrownValue = 0L
       val thrownBoxes = sortedBoxesToThrowAway.takeWhile { b =>
         thrownValue = thrownValue + BoxSelector.valueOf(b, reemissionDataOpt)

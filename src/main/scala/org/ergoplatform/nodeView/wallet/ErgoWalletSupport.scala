@@ -15,7 +15,7 @@ import org.ergoplatform.settings.{ErgoSettings, Parameters}
 import org.ergoplatform.utils.BoxUtils
 import org.ergoplatform.wallet.Constants.PaymentsScanId
 import org.ergoplatform.wallet.boxes.BoxSelector.BoxSelectionResult
-import org.ergoplatform.wallet.boxes.{BoxSelector, TrackedBox}
+import org.ergoplatform.wallet.boxes.{BoxSelector, ReplaceCompactCollectBoxSelector, TrackedBox}
 import org.ergoplatform.wallet.interpreter.ErgoProvingInterpreter
 import org.ergoplatform.wallet.mnemonic.Mnemonic
 import org.ergoplatform.wallet.transactions.TransactionBuilder
@@ -24,7 +24,7 @@ import sigma.Colls
 import sigma.ast.{ByteArrayConstant, ErgoTree}
 import sigma.data.ProveDlog
 import sigmastate.eval.Extensions._
-import sigma.Extensions.ArrayOps
+import sigma.Extensions.{ArrayOps, CollBytesOps}
 import sigmastate.utils.Extensions._
 
 import scala.util.{Failure, Success, Try}
@@ -266,6 +266,25 @@ trait ErgoWalletSupport extends ScorexLogging {
   }
 
   /**
+    * Checks that all the ERGs and tokens of input boxes are in transaction outputs, except of tokens to be burnt and
+    * re-emission tokens. If the latter are spent, the same amount of ERGs should be paid according to EIP-27.
+    */
+  private def requirePreservation(inputs: Seq[ErgoBox],
+                                  tx: UnsignedErgoTransaction,
+                                  burnTokens: TokensMap,
+                                  paidToReemission: Option[Long]): Unit = {
+    val reemissionTokenId = ergoSettings.chainSettings.reemission.reemissionTokenId
+    //calculate totals from the actual input and output boxes
+    def tokens(boxes: Seq[ErgoBoxCandidate]): TokensMap =
+      AssetUtils.mergeAssets(Map.empty, boxes.flatMap(_.additionalTokens.toArray).map { case (id, amount) => Map(id.toModifierId -> amount) }: _*)
+    val spentTokens = tokens(inputs)
+    val keptOrBurnt = AssetUtils.mergeAssets(tokens(tx.outputCandidates), burnTokens - reemissionTokenId)
+    require(inputs.map(_.value).sum == tx.outputCandidates.map(_.value).sum, "ERGs are not preserved")
+    require(spentTokens.getOrElse(reemissionTokenId, 0L) == paidToReemission.getOrElse(0L), "Re-emission tokens are not paid for")
+    require(keptOrBurnt.filter(_._2 != 0) == spentTokens - reemissionTokenId, "Tokens are not preserved")
+  }
+
+  /**
     * Generates new unsigned transaction according to given requests using stored or provided boxes.
     *
     * @param requests      - requests to transfer funds or to issue an asset
@@ -336,16 +355,37 @@ trait ErgoWalletSupport extends ScorexLogging {
         //thus total outputs assets will be reduced which is interpreted as _token burning_
         val targetAssetsWithBurn = AssetUtils.mergeAssets(targetAssets, burnTokensMap)
 
-        val selectionOpt = boxSelector.select(inputBoxes.iterator, targetBalance, targetAssetsWithBurn)
         val dataInputs = ErgoWalletServiceUtils.stringsToBoxes(dataInputsRaw).toIndexedSeq
-        selectionOpt.map { selectionResult =>
-          val changeAddressOpt: Option[ProveDlog] = state.getChangeAddress(addressEncoder).map(_.pubkey)
-          prepareUnsignedTransaction(outputs, state.getWalletHeight, selectionResult, dataInputs, changeAddressOpt) -> selectionResult.inputBoxes
-        } match {
-          case Right((txTry, inputs)) => txTry.map(tx => (tx, inputs.map(_.box).toIndexedSeq, dataInputs))
-          case Left(e) => Failure(
-            new Exception(s"Failed to find boxes to assemble a transaction for $outputs, \nreason: $e")
-          )
+        lazy val changeAddressOpt: Option[ProveDlog] = state.getChangeAddress(addressEncoder).map(_.pubkey)
+
+        def generate(selector: BoxSelector, retry: Boolean): Try[(UnsignedErgoTransaction, IndexedSeq[ErgoBox], IndexedSeq[ErgoBox])] = Try {
+          selector.select(inputBoxes.iterator, targetBalance, targetAssetsWithBurn) match {
+            case Right(selectionResult) =>
+              prepareUnsignedTransaction(outputs, state.getWalletHeight, selectionResult, dataInputs, changeAddressOpt).map { tx =>
+                val inputs = selectionResult.inputBoxes.map(_.box).toIndexedSeq
+                tx.outputs.foreach { box =>
+                  require(box.bytes.length <= ErgoBox.MaxBoxSize, s"Output box is too big: ${box.bytes.length} bytes")
+                  require(box.value >= BoxUtils.minimalErgoAmount(box, state.parameters),
+                    s"Not enough nanoERGs (${box.value}) in an output box of ${box.bytes.length} bytes")
+                }
+                if (retry) {
+                  requirePreservation(inputs, tx, burnTokensMap, selectionResult.payToReemissionBox.map(_.value))
+                }
+                (tx, inputs, dataInputs)
+              }
+            case Left(e) => Failure(
+              new Exception(s"Failed to find boxes to assemble a transaction for $outputs, \nreason: $e")
+            )
+          }
+        }.flatten
+
+        val result = generate(boxSelector, retry = false)
+        boxSelector match {
+          //if there is no valid transaction, try to split change by size of change boxes.
+          //not done for asset issuance, as id of new asset is set before the selection
+          case selector: ReplaceCompactCollectBoxSelector if result.isFailure && assetIssueBox.isEmpty =>
+            generate(selector.withChangeBySize, retry = true).orElse(result)
+          case _ => result
         }
       }
   }.flatten

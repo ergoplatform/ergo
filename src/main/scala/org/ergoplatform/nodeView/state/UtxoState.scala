@@ -16,11 +16,12 @@ import org.ergoplatform.utils.ScorexEncoding
 import org.ergoplatform.core._
 import org.ergoplatform.nodeView.LocallyGeneratedModifier
 import org.ergoplatform.validation.ModifierValidator
+import org.iq80.leveldb.DBException
 import scorex.crypto.authds.avltree.batch._
 import scorex.crypto.authds.avltree.batch.serialization.{BatchAVLProverManifest, BatchAVLProverSubtree}
 import scorex.crypto.authds.{ADDigest, ADValue}
 import scorex.crypto.hash.Digest32
-import scorex.db.{ByteArrayWrapper, LDBVersionedStore}
+import scorex.db.{ByteArrayWrapper, KVStoreReader, LDBVersionedStore}
 import scorex.util.ModifierId
 
 import scala.util.{Failure, Success, Try}
@@ -99,14 +100,31 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
         }
         opsResult
       }
-      ModifierValidator(stateContext.validationSettings)
-        .validateNoFailure(fbOperationFailed, blockOpsTry, ErgoTransaction.modifierTypeId)
-        .validateEquals(fbDigestIncorrect, expectedDigest, persistentProver.digest, headerId, Header.modifierTypeId)
-        .result
-        .toTry
+      blockOpsTry match {
+        // returned as is, as a validation error does not keep its cause
+        case Failure(t) if KVStoreReader.isDatabaseError(t) =>
+          Failure(t)
+        case _ =>
+          ModifierValidator(stateContext.validationSettings)
+            .validateNoFailure(fbOperationFailed, blockOpsTry, ErgoTransaction.modifierTypeId)
+            .validateEquals(fbDigestIncorrect, expectedDigest, persistentProver.digest, headerId, Header.modifierTypeId)
+            .result
+            .toTry
+      }
     } else {
       txProcessing.toTry.map(_ => ())
     }
+  }
+
+  /**
+    * Rolls the prover back to the given root. Returns a failure on a database error only, any other problem is thrown
+    */
+  private def rollbackProver(root: ADDigest): Try[Unit] = persistentProver.rollback(root) match {
+    case Failure(e) if KVStoreReader.isDatabaseError(e) =>
+      Failure(e)
+    case result =>
+      result.ensuring(java.util.Arrays.equals(persistentProver.digest, root))
+      Success(())
   }
 
   override def applyModifier(mod: BlockSection, estimatedTip: Option[Height])
@@ -146,7 +164,8 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
 
             if (!store.get(org.ergoplatform.core.idToBytes(fb.id))
                   .exists(w => java.util.Arrays.equals(w, fb.header.stateRoot))) {
-              throw new Exception("Storage kept roothash is not equal to the declared one")
+              // the value has just been written, so it is a database problem, not a problem of the block
+              throw new DBException("Storage kept roothash is not equal to the declared one")
             }
 
             if (!java.util.Arrays.equals(fb.header.stateRoot, persistentProver.digest)) {
@@ -173,13 +192,12 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
                * We are trying to generate proof again now.
                */
 
-              persistentProver.rollback(inRoot)
-                .ensuring(java.util.Arrays.equals(persistentProver.digest, inRoot))
+              rollbackProver(inRoot).get
 
               ErgoState.stateChanges(fb.blockTransactions.txs) match {
                 case Success(stateChanges) =>
                  val mods = stateChanges.operations
-                  mods.foreach( modOp => persistentProver.performOneOperation(modOp))
+                  mods.foreach( modOp => persistentProver.performOneOperation(modOp).get)
 
                   // meta is the same as it is block-specific
                   proofBytes = persistentProver.generateProofAndUpdateStorage(meta)
@@ -209,9 +227,15 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
         stateTry.recoverWith[UtxoState] { case e =>
           log.warn(s"Error while applying full block with header ${fb.header.encodedId} to UTXOState with root" +
             s" ${Algos.encode(inRoot)}, reason: ${LoggingUtil.getReasonMsg(e)} ", e)
-          persistentProver.rollback(inRoot)
-            .ensuring(java.util.Arrays.equals(persistentProver.digest, inRoot))
-          Failure(e)
+          if (KVStoreReader.isDatabaseError(e)) {
+            persistentProver.rollback(inRoot) // a failure is logged by the storage
+            Failure(e)
+          } else {
+            rollbackProver(inRoot) match {
+              case Failure(databaseError) => Failure(UtxoState.InvalidBlockRollbackError(e, databaseError))
+              case _ => Failure(e)
+            }
+          }
         }
       }
 
@@ -230,6 +254,13 @@ class UtxoState(override val persistentProver: PersistentBatchAVLProver[Digest32
 }
 
 object UtxoState {
+
+  /**
+    * A block is found to be invalid, and then its changes can not be undone because of a database error. So the block
+    * is to be reported as invalid, but the state can not be used anymore
+    */
+  case class InvalidBlockRollbackError(validationError: Throwable, databaseError: Throwable)
+    extends Exception("State can not be rolled back after an invalid block", databaseError)
 
   /**
     * Short synonym for AVL+ tree type used in the node

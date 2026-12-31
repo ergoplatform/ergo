@@ -2,8 +2,10 @@ package scorex.db
 
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
-import org.iq80.leveldb.{DB, ReadOptions}
+import org.fusesource.leveldbjni.internal.NativeDB
+import org.iq80.leveldb.{DB, DBException, ReadOptions}
 
+import scala.annotation.tailrec
 import scala.collection.mutable
 
 /**
@@ -127,6 +129,22 @@ trait KVStoreReader extends AutoCloseable {
     } finally {
       lock.writeLock().unlock()
     }
+  }
+
+}
+
+object KVStoreReader {
+
+  /**
+    * Whether an error, or one of its causes, was thrown by the database. Such an error comes from the local storage
+    * and says nothing about validity of the data being processed.
+    */
+  @tailrec
+  def isDatabaseError(error: Throwable): Boolean = error match {
+    case null => false
+    // the native one is wrapped into a RuntimeException by database iterators
+    case _: DBException | _: NativeDB.DBException => true
+    case e => isDatabaseError(e.getCause)
   }
 
 }

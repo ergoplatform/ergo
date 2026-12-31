@@ -17,11 +17,13 @@ import org.ergoplatform.nodeView.history.ErgoHistory
 import org.ergoplatform.nodeView.mempool.ErgoMemPool
 import org.ergoplatform.nodeView.mempool.ErgoMemPoolUtils.ProcessingOutcome
 import org.ergoplatform.nodeView.state._
+import org.ergoplatform.nodeView.state.UtxoState.InvalidBlockRollbackError
 import org.ergoplatform.nodeView.wallet.ErgoWallet
 import org.ergoplatform.settings.{Algos, Constants, ErgoSettings, NetworkType, ScorexSettings}
 import org.ergoplatform.utils.{LoggingUtil, ScorexEncoding}
 import org.ergoplatform.validation.{MalformedModifierError, RecoverableModifierError}
 import org.ergoplatform.wallet.utils.FileUtils
+import scorex.db.KVStoreReader
 import scorex.util.{ModifierId, ScorexLogging}
 import spire.syntax.all.cfor
 
@@ -62,6 +64,12 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
   private val headersCache = new ErgoModifiersCache(8192)
 
   private val modifiersCache = new ErgoModifiersCache(384)
+
+  /**
+    * Set when the node is being stopped on a database error. The state is behind the history then, so modifiers left
+    * in the message being processed must not be applied.
+    */
+  private var stoppedOnDatabaseError: Boolean = false
 
   /**
     * The main data structure a node software is taking care about, a node view consists
@@ -252,7 +260,13 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
         if (updateInfo.failedMod.isEmpty) {
           val chainTipOpt = history.estimatedTip()
           // todo: make cleaner ADProofs dump instead of pmodModify , see https://github.com/ergoplatform/ergo/issues/2413
-          updateInfo.state.applyModifier(modToApply, chainTipOpt)(lm => pmodModify(lm.pmod, local = true)) match {
+          val stateAfterApplyTry = try {
+            updateInfo.state.applyModifier(modToApply, chainTipOpt)(lm => pmodModify(lm.pmod, local = true))
+          } catch {
+            // for example, state context is read before the modifier is being applied
+            case NonFatal(e) if KVStoreReader.isDatabaseError(e) => Failure(e)
+          }
+          stateAfterApplyTry match {
             case Success(stateAfterApply) =>
               history.reportModifierIsValid(modToApply).map { newHis =>
                 if (modToApply.modifierTypeId == ErgoFullBlock.modifierTypeId) {
@@ -267,7 +281,14 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
                 }
                 UpdateInformation(newHis, stateAfterApply, None, None, updateInfo.suffix :+ modToApply)
               }
-            case Failure(e) =>
+            case Failure(e) if KVStoreReader.isDatabaseError(e) && !e.isInstanceOf[InvalidBlockRollbackError] =>
+              // the modifier may be valid, so it is not reported as invalid, and the node is stopped by pmodModify
+              Failure(e)
+            case Failure(error) =>
+              val (e, databaseErrorOpt) = error match {
+                case InvalidBlockRollbackError(validationError, databaseError) => (validationError, Some(databaseError))
+                case _ => (error, None)
+              }
               log.warn(s"Invalid modifier! Typeid: ${modToApply.modifierTypeId} id: ${modToApply.id} ", e)
               history.reportModifierIsInvalid(modToApply, progressInfo).map { case (newHis, newProgressInfo) =>
                 context.system.eventStream.publish(SemanticallyFailedModification(modToApply.modifierTypeId, modToApply.id, e))
@@ -278,6 +299,9 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
                   context.system.eventStream.publish(FailedOnRecheckTransaction(txId, new Exception("Became invalid")))
                 }
                 UpdateInformation(newHis, updateInfo.state, Some(modToApply), Some(newProgressInfo), updateInfo.suffix)
+              }.flatMap { info =>
+                // the state is not rolled back, so no other modifier can be applied, and the node is stopped by pmodModify
+                databaseErrorOpt.fold[Try[UpdateInformation]](Success(info))(Failure(_))
               }
           }
         } else success
@@ -526,7 +550,9 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
     * @param local whether the modifier was generated locally or not
     */
   protected def pmodModify(pmod: BlockSection, local: Boolean): Unit = {
-    if (!history().contains(pmod.id)) { // todo: .contains reads modifier pmod fully here if in db
+    if (stoppedOnDatabaseError) {
+      log.debug(s"Modifier ${pmod.encodedId} is not processed, as the node is being stopped")
+    } else if (!history().contains(pmod.id)) { // todo: .contains reads modifier pmod fully here if in db
 
       // if ADProofs block section generated locally, just dump it into the database
       if (pmod.modifierTypeId == ADProofs.modifierTypeId && local && settings.networkType == NetworkType.MainNet) {
@@ -623,6 +649,12 @@ abstract class ErgoNodeViewHolder[State <: ErgoState[State]](settings: ErgoSetti
                   if (progressInfo.chainSwitchingNeeded) {
                     context.system.eventStream.publish(Rollback(progressInfo.branchPoint.get))
                   }
+                case Failure(e) if KVStoreReader.isDatabaseError(e) =>
+                  log.error(s"Database error while applying modifier ${pmod.encodedId} to the state, shutting down " +
+                    "the node. Check the disk and the error before restarting", e)
+                  stoppedOnDatabaseError = true
+                  ErgoApp.shutdownSystem()(context.system)
+                  context.stop(self)
                 case Failure(e) =>
                   log.warn(s"Can`t apply persistent modifier (id: ${pmod.encodedId}, contents: $pmod) to minimal state", e)
                   updateNodeView(updatedHistory = Some(newHistory))

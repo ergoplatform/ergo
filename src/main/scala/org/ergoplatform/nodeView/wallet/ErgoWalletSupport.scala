@@ -15,6 +15,7 @@ import org.ergoplatform.settings.{ErgoSettings, Parameters}
 import org.ergoplatform.utils.BoxUtils
 import org.ergoplatform.wallet.Constants.PaymentsScanId
 import org.ergoplatform.wallet.boxes.BoxSelector.BoxSelectionResult
+import org.ergoplatform.wallet.boxes.DefaultBoxSelector.ChangeBySize
 import org.ergoplatform.wallet.boxes.{BoxSelector, ReplaceCompactCollectBoxSelector, TrackedBox}
 import org.ergoplatform.wallet.interpreter.ErgoProvingInterpreter
 import org.ergoplatform.wallet.mnemonic.Mnemonic
@@ -384,7 +385,11 @@ trait ErgoWalletSupport extends ScorexLogging {
           //if there is no valid transaction, try to split change by size of change boxes.
           //not done for asset issuance, as id of new asset is set before the selection
           case selector: ReplaceCompactCollectBoxSelector if result.isFailure && assetIssueBox.isEmpty =>
-            generate(selector.withChangeBySize, retry = true).orElse(result)
+            val payToReemissionSize = selector.reemissionDataOpt.fold(0) { _ =>
+              ergoSettings.chainSettings.reemission.reemissionRules.payToReemission.bytes.length
+            }
+            val changeBySize = ChangeBySize(state.parameters.minValuePerByte, state.getWalletHeight, outputs.size, payToReemissionSize)
+            generate(selector.withChangeBySize(changeBySize), retry = true).orElse(result)
           case _ => result
         }
       }

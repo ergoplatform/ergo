@@ -14,25 +14,28 @@ import org.ergoplatform.nodeView.wallet.ErgoWalletService.{
 }
 import org.ergoplatform.nodeView.wallet.WalletScanLogic.ScanResults
 import org.ergoplatform.nodeView.wallet.persistence.{OffChainRegistry, WalletRegistry, WalletStorage}
-import org.ergoplatform.nodeView.wallet.requests.{AssetIssueRequest, BurnTokensRequest, PaymentRequest}
+import org.ergoplatform.nodeView.wallet.requests.{AssetIssueRequest, BurnTokensRequest, PaymentRequest, TransactionGenerationRequest}
 import org.ergoplatform.nodeView.wallet.scanning.{EqualsScanningPredicate, ScanRequest, ScanWalletInteraction}
 import org.ergoplatform.sdk.SecretString
+import org.ergoplatform.sdk.wallet.TokensMap
 import org.ergoplatform.sdk.wallet.secrets.{DerivationPath, ExtendedSecretKey}
 import org.ergoplatform.settings.Constants.TrueTree
-import org.ergoplatform.settings.ErgoSettings
+import org.ergoplatform.settings.{ErgoSettings, Parameters}
 import org.ergoplatform.utils.fixtures.WalletFixture
 import org.ergoplatform.utils.generators.ErgoNodeTransactionGenerators.validErgoTransactionGen
 import org.ergoplatform.utils.{ErgoCorePropertyTest, MempoolTestHelpers, WalletTestOps}
 import org.ergoplatform.wallet.Constants.{PaymentsScanId, ScanId}
-import org.ergoplatform.wallet.boxes.BoxSelector.BoxSelectionResult
-import org.ergoplatform.wallet.boxes.{ErgoBoxSerializer, ReplaceCompactCollectBoxSelector, TrackedBox}
+import org.ergoplatform.wallet.boxes.BoxSelector.{BoxSelectionError, BoxSelectionResult}
+import org.ergoplatform.wallet.boxes.{DefaultBoxSelector, ErgoBoxSerializer, ReemissionData, ReplaceCompactCollectBoxSelector, TrackedBox}
 import org.ergoplatform.wallet.crypto.ErgoSignature
 import org.ergoplatform.wallet.interpreter.ErgoProvingInterpreter
 import org.ergoplatform.wallet.mnemonic.Mnemonic
 import org.ergoplatform.wallet.secrets.JsonSecretStorage
 import org.scalacheck.Gen
 import org.scalatest.BeforeAndAfterAll
+import scorex.crypto.hash.Blake2b256
 import scorex.db.{LDBKVStore, LDBVersionedStore}
+import scorex.util.bytesToId
 import scorex.util.encode.Base16
 import sigma.Extensions.ArrayOps
 import sigma.ast.{ByteArrayConstant, EvaluatedValue, FalseLeaf, SType}
@@ -309,6 +312,198 @@ class ErgoWalletServiceSpec
         signedTx.inputs.size shouldBe 1
         signedTx.outputs.size shouldBe 2
 
+      }
+    }
+  }
+
+  property("it should not generate a transaction with a change box below the minimum value") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val boxSelector = new ReplaceCompactCollectBoxSelector(settings.walletSettings.maxInputs, settings.walletSettings.optimalInputs, None)
+        val input = Seq(Base16.encode(ErgoBoxSerializer.toBytes(testBox(1000000000L, pks.head.script, 0))))
+        def generate(change: Long) =
+          generateUnsignedTransaction(wState, boxSelector, Seq(PaymentRequest(pks.head, 1000000000L - change, Array.empty, Map.empty)), input, Seq.empty)
+
+        generate(0L).get._1.outputs.size shouldBe 1
+        generate(1L).failed.get.getMessage should include("in an output box")
+        generate(100000L).get._1.outputs.last.value shouldBe 100000L
+      }
+    }
+  }
+
+  property("it should split change by size only if there is no valid transaction otherwise") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val selector = new ReplaceCompactCollectBoxSelector(3, 3, None)
+        def token(i: Int) = Blake2b256(s"token$i").toTokenId
+        def generate(request: TransactionGenerationRequest, boxes: Seq[ErgoBox]) =
+          generateUnsignedTransaction(wState, selector, Seq(request), boxes.map(b => Base16.encode(ErgoBoxSerializer.toBytes(b))), Seq.empty)
+        val payment = PaymentRequest(pks.head, 1000000000L, Array.empty, Map.empty)
+
+        // change of 27000 nanoERG is just enough for the change box of 75 bytes, so the usual selection is used
+        val boxes = Seq(100000L, 499900000L, 500027000L).map(v => testBox(v, pks.head.script, 0))
+        val spare = testBox(200000L, pks.head.script, 0)
+        val (tx1, inputs1, _) = generate(payment, boxes :+ spare).get
+        inputs1 shouldBe boxes
+        tx1.outputs.last.bytes.length shouldBe 75
+        tx1.outputs.map(_.value) shouldBe Seq(1000000000L, 27000L)
+
+        // there is no second try for asset issuance, as id of the asset is id of the first box available
+        val issue = AssetIssueRequest(pks.head, Some(1000000000L), 1L, "name", "description", 0, None)
+        val (tx2, inputs2, _) = generate(issue, boxes :+ spare).get
+        inputs2 shouldBe boxes
+        tx2.outputs.head.additionalTokens.toArray.map(_._1) shouldBe Array(inputs2.head.id.toTokenId)
+        val tooManyTokens = (0 until 2).map(i => testBox(600000000L, pks.head.script, 0, (0 until 50).map(j => token(i * 50 + j) -> Long.MaxValue)))
+        generate(issue, tooManyTokens).failed.get.getMessage should include("Output box is too big")
+        val issueWithDust = AssetIssueRequest(pks.head, Some(1000000000L - 1L), 1L, "name", "description", 0, None)
+        generate(issueWithDust, Seq(testBox(1000000000L, pks.head.script, 0))).failed.get.getMessage should include("Not enough nanoERGs (1)")
+
+        // 100 tokens with big amounts do not fit into one box
+        val (tx3, _, _) = generate(payment, tooManyTokens).get
+        tx3.outputs.size shouldBe 3
+        tx3.outputs.map(_.value).sum shouldBe 1200000000L
+        tx3.outputs.flatMap(_.additionalTokens.toArray).toSet shouldBe tooManyTokens.flatMap(_.additionalTokens.toArray).toSet
+
+        // less than MinBoxValue is enough for a change box with one token
+        val oneToken = testBox(1000100000L, pks.head.script, 0, Seq(token(0) -> 55L))
+        generate(payment, Seq(oneToken)).get._1.outputs.last.additionalTokens.toArray shouldBe Array(token(0) -> 55L)
+      }
+    }
+  }
+
+  property("second try should use current minimum value per byte and height") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val selector = new ReplaceCompactCollectBoxSelector(3, 3, None)
+        val token = Blake2b256("token").toTokenId
+        // change box with one token and creation height 0 is of 108 bytes
+        Seq(360, 400, 200).foreach { minValuePerByte =>
+          val params = new Parameters(parameters.height,
+            parameters.parametersTable.updated(Parameters.MinValuePerByteIncrease, minValuePerByte), parameters.proposedUpdate)
+          val wState = initialState(store, versionedStore).copy(parameters = params)
+          def generate(change: Long) = {
+            val input = Seq(Base16.encode(ErgoBoxSerializer.toBytes(testBox(1000000000L + change, pks.head.script, 0, Seq(token -> 1L)))))
+            generateUnsignedTransaction(wState, selector, Seq(PaymentRequest(pks.head, 1000000000L, Array.empty, Map.empty)), input, Seq.empty)
+          }
+          val change = generate(108L * minValuePerByte).get._1.outputs.last
+          change.bytes.length shouldBe 108
+          change.value shouldBe 108L * minValuePerByte
+          generate(108L * minValuePerByte - 1).isFailure shouldBe true
+        }
+      }
+    }
+  }
+
+  property("second try should pick one more box only if change or payment to re-emission contract is not funded") {
+    def token(i: Int) = Blake2b256(s"token$i").toTokenId
+    def id(i: Int) = bytesToId(Blake2b256(s"token$i"))
+    // ids in the test settings are too short for a token in a box
+    object WalletSupport extends ErgoWalletSupport {
+      override val ergoSettings: ErgoSettings = settings.copy(chainSettings = settings.chainSettings.copy(
+        reemission = settings.chainSettings.reemission.copy(
+          reemissionTokenId = id(1000), reemissionNftId = id(1001))))
+      def generate(state: ErgoWalletState, selector: ReplaceCompactCollectBoxSelector, requests: Seq[PaymentRequest], boxes: Seq[ErgoBox]) =
+        generateUnsignedTransaction(state, selector, requests, boxes.map(b => Base16.encode(ErgoBoxSerializer.toBytes(b))), Seq.empty).get
+    }
+    val reemissionData = ReemissionData(id(1001), id(1000))
+    def box(value: Long, tokens: (ErgoBox.TokenId, Long)*) = testBox(value, pks.head.script, 0, tokens)
+    def payment(value: Long, tokens: (ErgoBox.TokenId, Long)*) = PaymentRequest(pks.head, value, tokens.toArray, Map.empty)
+
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val selector = new ReplaceCompactCollectBoxSelector(100, 3, None)
+
+        // change box with one token is of 108 bytes, or of 109 bytes if its index is 128 or more
+        val boxes = Seq(box(100000000L), box(400000000L), box(500000000L + 108 * 360, token(0) -> 1L), box(200000L))
+        def payments(count: Int) = Seq.fill(count - 1)(payment(1000000L)) :+ payment(1000000000L - (count - 1) * 1000000L)
+        WalletSupport.generate(wState, selector, payments(127), boxes)._2 shouldBe boxes.take(3)
+        val (tx1, inputs1, _) = WalletSupport.generate(wState, selector, payments(128), boxes)
+        inputs1 shouldBe boxes
+        tx1.outputs.last.value shouldBe 108 * 360 + 200000L
+
+        // one re-emission token is not enough to pay for a box with re-emission contract
+        val withReemission = Seq(box(100000000L), box(400000000L), box(500100001L, token(1000) -> 1L), box(400000L, token(1000) -> 200000L))
+        val (tx2, inputs2, _) = WalletSupport.generate(wState, new ReplaceCompactCollectBoxSelector(100, 3, Some(reemissionData)), Seq(payment(1000000000L)), withReemission)
+        inputs2 shouldBe withReemission
+        tx2.outputs.map(_.value) shouldBe Seq(1000000000L, 200001L, 300000L)
+
+        // 99 tokens with small amounts need one change box only, so the last box is not needed
+        val manyTokens = box(501300000L, (0 until 100).map(i => token(i) -> 1L): _*)
+        val withAsset = Seq(box(100000000L, token(0) -> 1L), box(400000000L, token(0) -> 1L), manyTokens, box(200000L, token(0) -> 1L))
+        val (tx3, inputs3, _) = WalletSupport.generate(wState, new ReplaceCompactCollectBoxSelector(3, 3, None), Seq(payment(1000000000L, token(0) -> 2L)), withAsset)
+        inputs3 shouldBe withAsset.take(3)
+        tx3.outputs.map(_.additionalTokens.length) shouldBe Seq(1, 100)
+      }
+    }
+  }
+
+  property("second try should be refused if ERG or tokens are not preserved") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        def token(i: Int) = Blake2b256(s"token$i").toTokenId
+        // change does not fit into one box, so there is the second try
+        val boxes = (0 until 2).map(i => testBox(600000000L, pks.head.script, 0, (0 until 50).map(j => token(i * 50 + j) -> Long.MaxValue)))
+
+        // selector with result of the second try changed
+        def selector(change: Seq[ErgoBoxAssets] => (Seq[ErgoBoxAssets], Option[ErgoBoxAssets])) =
+          new ReplaceCompactCollectBoxSelector(3, 3, None) {
+            override def withChangeBySize(changeBySize: DefaultBoxSelector.ChangeBySize): ReplaceCompactCollectBoxSelector =
+              new ReplaceCompactCollectBoxSelector(3, 3, None, Some(changeBySize)) {
+                override def select[T <: ErgoBoxAssets](inputBoxes: Iterator[T],
+                                                        externalFilter: T => Boolean,
+                                                        targetBalance: Long,
+                                                        targetAssets: TokensMap): Either[BoxSelectionError, BoxSelectionResult[T]] =
+                  super.select(inputBoxes, externalFilter, targetBalance, targetAssets).right.map { res =>
+                    val (changeBoxes, payToReemission) = change(res.changeBoxes)
+                    new BoxSelectionResult(res.inputBoxes, changeBoxes, payToReemission)
+                  }
+              }
+          }
+        def generate(change: Seq[ErgoBoxAssets] => (Seq[ErgoBoxAssets], Option[ErgoBoxAssets])) =
+          generateUnsignedTransaction(wState, selector(change), Seq(PaymentRequest(pks.head, 1000000000L, Array.empty, Map.empty)),
+            boxes.map(b => Base16.encode(ErgoBoxSerializer.toBytes(b))), Seq.empty)
+
+        generate(changeBoxes => changeBoxes -> None).get._1.outputs.flatMap(_.additionalTokens.toArray).size shouldBe 100
+
+        // one token is lost
+        generate { changeBoxes =>
+          val first = changeBoxes.head
+          (ErgoBoxAssetsHolder(first.value, first.tokens.tail) +: changeBoxes.tail) -> None
+        }.isFailure shouldBe true
+
+        // some ERG is lost
+        generate { changeBoxes =>
+          val first = changeBoxes.head
+          (ErgoBoxAssetsHolder(first.value - 1, first.tokens) +: changeBoxes.tail) -> None
+        }.isFailure shouldBe true
+
+        // payment to re-emission contract, but no re-emission tokens are spent
+        generate { changeBoxes =>
+          val first = changeBoxes.head
+          (ErgoBoxAssetsHolder(first.value - 1000000L, first.tokens) +: changeBoxes.tail) -> Some(ErgoBoxAssetsHolder(1000000L))
+        }.isFailure shouldBe true
+      }
+    }
+  }
+
+  property("second try should burn requested tokens only") {
+    withVersionedStore(2) { versionedStore =>
+      withStore { store =>
+        val wState = initialState(store, versionedStore)
+        val selector = new ReplaceCompactCollectBoxSelector(3, 3, None)
+        def token(i: Int) = Blake2b256(s"token$i").toTokenId
+        // change is less than MinBoxValue, so there is the second try
+        val box = testBox(1000200000L, pks.head.script, 0, (0 until 3).map(i => token(i) -> 5L))
+        val requests = Seq(
+          PaymentRequest(pks.head, 1000000000L, Array.empty, Map.empty),
+          BurnTokensRequest(Array(token(0) -> 5L, token(1) -> 2L))
+        )
+        val (tx, _, _) = generateUnsignedTransaction(wState, selector, requests, Seq(Base16.encode(ErgoBoxSerializer.toBytes(box))), Seq.empty).get
+        tx.outputs.flatMap(_.additionalTokens.toArray).toSet shouldBe Set(token(1) -> 3L, token(2) -> 5L)
       }
     }
   }
